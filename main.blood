@@ -9,6 +9,13 @@ namespace kirim
 // Kirim-Design.html; slice spec: Astra High R2 90/100.
 
 const LIMIT: u64 = 2097152
+// Single shared depth limit: baseline preflight and the contract
+// comparator must agree, or a deep baseline passes pre-send checks
+// and only fails after the request was already sent (Sol R4).
+const CONTRACT_DEPTH: u64 = 64
+// Response bodies without a baseline only need dup-key/pointer scans,
+// which tolerate deeper nesting than contract comparison.
+const SCAN_DEPTH: u64 = 128
 const VERSION: str = "0.1.0"
 
 struct CheckResult {
@@ -170,8 +177,8 @@ fn field_key(f: std.json.Field) -> Option<str> {
 // fields pass; missing / type change / non-nullable -> null fail.
 fn compare_contract(base: std.json.Cursor, actual: std.json.Cursor, path: str, depth: u64) -> ContractResult {
     let out: Vec<CheckResult> = []
-    if depth > 64 {
-        out.push(fail_result("contract $path", "depth <= 64", "depth exceeded"))
+    if depth > CONTRACT_DEPTH {
+        out.push(fail_result("contract $path", "depth <= ${std.text.show(CONTRACT_DEPTH)}", "depth exceeded"))
         return ContractResult { results: out, incomplete: true }
     }
     let bk = try { base.kind()? } catch { _ => return ContractResult { results: out, incomplete: true } }
@@ -185,6 +192,38 @@ fn compare_contract(base: std.json.Cursor, actual: std.json.Cursor, path: str, d
     }
     if bk is .Object {
         let incomplete = false
+        // Index actual fields once per object: sorted-index + binary
+        // search. get_field per baseline key is quadratic on wide
+        // objects (20k identical keys took 7s, Sol R4). Deterministic,
+        // no hash table on untrusted keys.
+        let actual_keys: Vec<str> = []
+        let actual_values: Vec<std.json.Cursor> = []
+        let ac = actual
+        while true {
+            let f = try { ac.next_field()? } catch { _ => { incomplete = true; break } }
+            let field = f ?? break
+            let akey = field_key(field) ?? {
+                incomplete = true
+                continue
+            }
+            actual_keys.push(akey)
+            actual_values.push(field.value)
+        }
+        let sorted_idx: Vec<u64> = []
+        let ai: u64 = 0
+        while ai < actual_keys.len() {
+            sorted_idx.push(ai)
+            ai += 1
+        }
+        sorted_idx.sort_by { a, b =>
+            if actual_keys[a] < actual_keys[b] {
+                .Less
+            } else if actual_keys[a] > actual_keys[b] {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
         let c = base
         while true {
             let f = try { c.next_field()? } catch { _ => { incomplete = true; break } }
@@ -194,8 +233,24 @@ fn compare_contract(base: std.json.Cursor, actual: std.json.Cursor, path: str, d
                 continue
             }
             let child_path = "$path/$key"
-            let found = try { actual.get_field(key.clone())? } catch { _ => .None }
-            if found is .Some(av) {
+            // Binary search over sorted actual keys.
+            let lo: u64 = 0
+            let hi: u64 = sorted_idx.len()
+            let found_idx: i64 = -1
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let mk = actual_keys[sorted_idx[mid]].clone()
+                if mk == key {
+                    found_idx = sorted_idx[mid].to_i64()
+                    break
+                } else if mk < key {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if found_idx >= 0 {
+                let av = actual_values[found_idx.to_u64()]
                 let sub = compare_contract(field.value, av, child_path, depth + 1)
                 if sub.incomplete {
                     incomplete = true
@@ -238,8 +293,8 @@ fn compare_contract(base: std.json.Cursor, actual: std.json.Cursor, path: str, d
 // Duplicate decoded object keys make a body ambiguous: pointer lookup
 // and contract comparison could each see a different value. Scan the
 // whole document; 0 ok, 1 duplicate, 2 incomplete (depth/undecodable).
-fn dup_key_scan(cur: std.json.Cursor, depth: u64) -> u8 {
-    if depth > 128 {
+fn dup_key_scan(cur: std.json.Cursor, depth: u64, max_depth: u64) -> u8 {
+    if depth > max_depth {
         return 2
     }
     let k = try { cur.kind()? } catch { _ => return 2 }
@@ -266,7 +321,7 @@ fn dup_key_scan(cur: std.json.Cursor, depth: u64) -> u8 {
             i += 1
         }
         for value in values {
-            let sub = dup_key_scan(value, depth + 1)
+            let sub = dup_key_scan(value, depth + 1, max_depth)
             if sub != 0 {
                 return sub
             }
@@ -278,7 +333,7 @@ fn dup_key_scan(cur: std.json.Cursor, depth: u64) -> u8 {
         while true {
             let e = try { c.next_elem()? } catch { _ => return 2 }
             let elem = e ?? break
-            let sub = dup_key_scan(elem, depth + 1)
+            let sub = dup_key_scan(elem, depth + 1, max_depth)
             if sub != 0 {
                 return sub
             }
@@ -286,6 +341,33 @@ fn dup_key_scan(cur: std.json.Cursor, depth: u64) -> u8 {
         return 0
     }
     0
+}
+
+// Every baseline limit the comparator/evaluator enforces, checked
+// identically pre-transport and in evaluate: empty, size > LIMIT,
+// invalid JSON, duplicate keys, depth > CONTRACT_DEPTH. Returns ""
+// when the baseline is usable, else the exit-2 error message.
+// Audit (Sol R4): size and depth previously had no/mismatched
+// preflight; key count needs no cap now that dup scan sorts and
+// comparison binary-searches (both O(n log n)).
+fn baseline_preflight(baseline: str) -> str {
+    if baseline.trim().len() == 0 {
+        return "baseline contract is empty"
+    }
+    if baseline.len() > LIMIT {
+        return "baseline contract ${std.text.show(baseline.len())} bytes exceeds processing limit ${std.text.show(LIMIT)}"
+    }
+    if !json_valid(baseline.clone()) {
+        return "baseline contract is not valid JSON"
+    }
+    let scan = dup_key_scan(std.json.Cursor.new(std.bytes.of_str(baseline.clone())), 0, CONTRACT_DEPTH)
+    if scan == 1 {
+        return "baseline contract has duplicate JSON object keys"
+    }
+    if scan == 2 {
+        return "baseline contract depth exceeds contract limit ${std.text.show(CONTRACT_DEPTH)} or undecodable key"
+    }
+    ""
 }
 
 fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str, baseline_declared: bool, actual_status: u64, body: str, body_bytes: u64) -> Verdict {
@@ -309,11 +391,11 @@ fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str,
         }
         ci += 1
     }
-    if baseline_declared && baseline.trim().len() == 0 {
-        return Verdict { code: 2, results: results, error: "baseline contract is empty" }
-    }
-    if baseline_declared && !json_valid(baseline.clone()) {
-        return Verdict { code: 2, results: results, error: "baseline contract is not valid JSON" }
+    if baseline_declared {
+        let pre = baseline_preflight(baseline.clone())
+        if pre.len() > 0 {
+            return Verdict { code: 2, results: results, error: pre }
+        }
     }
     // The documented processing limit applies to every check type,
     // status-only included; body_bytes is the raw byte count even
@@ -325,17 +407,12 @@ fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str,
     if needs_json && !json_valid(body.clone()) {
         return Verdict { code: 2, results: results, error: "response body is not valid JSON" }
     }
-    if baseline_declared {
-        let base_scan = dup_key_scan(std.json.Cursor.new(std.bytes.of_str(baseline.clone())), 0)
-        if base_scan == 1 {
-            return Verdict { code: 2, results: results, error: "baseline contract has duplicate JSON object keys" }
-        }
-        if base_scan == 2 {
-            return Verdict { code: 2, results: results, error: "baseline contract depth exceeds scan limit or undecodable key" }
-        }
-    }
     if needs_json {
-        let body_scan = dup_key_scan(std.json.Cursor.new(std.bytes.of_str(body.clone())), 0)
+        // Body scan depth SCAN_DEPTH: comparator recursion follows
+        // the baseline template (preflight-capped at CONTRACT_DEPTH),
+        // so a deep added response field still passes; only dup-key
+        // ambiguity beyond SCAN_DEPTH is exit 2.
+        let body_scan = dup_key_scan(std.json.Cursor.new(std.bytes.of_str(body.clone())), 0, SCAN_DEPTH)
         if body_scan == 1 {
             return Verdict { code: 2, results: results, error: "response body has duplicate JSON object keys" }
         }
@@ -369,7 +446,7 @@ fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str,
             }
         }
         if compared.incomplete {
-            return Verdict { code: 2, results: results, error: "contract comparison incomplete: depth exceeds 64 or undecodable key" }
+            return Verdict { code: 2, results: results, error: "contract comparison incomplete: depth exceeds ${std.text.show(CONTRACT_DEPTH)} or undecodable key" }
         }
     }
     let all_pass = true
@@ -922,20 +999,13 @@ fn run_cli(args: Vec<str>) -> u8
                     return fail2(format, name, method_name, "", "cannot read baseline contract", secret)?
                 } }
                 baseline_declared = true
-                if baseline.trim().len() == 0 {
-                    return fail2(format, name, method_name, "", "baseline contract is empty", secret)?
-                }
-                if !json_valid(baseline.clone()) {
-                    return fail2(format, name, method_name, "", "baseline contract is not valid JSON", secret)?
-                }
-                // Validate fully pre-transport: an invalid baseline must
-                // never cause a request to be sent (POST side effects).
-                let base_scan = dup_key_scan(std.json.Cursor.new(std.bytes.of_str(baseline.clone())), 0)
-                if base_scan == 1 {
-                    return fail2(format, name, method_name, "", "baseline contract has duplicate JSON object keys", secret)?
-                }
-                if base_scan == 2 {
-                    return fail2(format, name, method_name, "", "baseline contract depth exceeds scan limit or undecodable key", secret)?
+                // Validate fully pre-transport with the exact limits
+                // evaluate/comparator enforce (baseline_preflight):
+                // an unusable baseline must never cause a request to
+                // be sent (POST side effects, Sol R3/R4).
+                let pre = baseline_preflight(baseline.clone())
+                if pre.len() > 0 {
+                    return fail2(format, name, method_name, "", pre, secret)?
                 }
             } else {
                 return fail2(format, name, method_name, "", "expect.baseline must be a string path, got ${toml_kind_name(bv)}", secret)?
@@ -1312,7 +1382,7 @@ test "r3: dup scan many keys sorted not quadratic" {
         i += 1
     }
     body.push("}")
-    assert dup_key_scan(std.json.Cursor.new(std.bytes.of_str(body.clone())), 0) == 0
+    assert dup_key_scan(std.json.Cursor.new(std.bytes.of_str(body.clone())), 0, SCAN_DEPTH) == 0
     assert code_of(200, ["/k19999"], ["number"], "", 200, body.clone()) == 0
     let dup = "{"
     i = 0
@@ -1324,7 +1394,7 @@ test "r3: dup scan many keys sorted not quadratic" {
         i += 1
     }
     dup.push(",\"k0\":2}")
-    assert dup_key_scan(std.json.Cursor.new(std.bytes.of_str(dup)), 0) == 1
+    assert dup_key_scan(std.json.Cursor.new(std.bytes.of_str(dup)), 0, SCAN_DEPTH) == 1
 }
 
 test "prop r3: path equal to secret never in report" (seed: u64, mut t: std.Tape) {
@@ -1340,4 +1410,77 @@ test "prop r3: path equal to secret never in report" (seed: u64, mut t: std.Tape
     assert !str_contains(out2.clone(), secret.clone())
     let text = report_text("request", "", "", 0, v, 0, secret.clone())
     assert !str_contains(text, secret.clone())
+}
+
+// ---------- Sol R4 regressions ----------
+
+test "r4: baseline depth preflight matches comparator limit" {
+    // At the limit: preflight passes and comparison completes.
+    assert baseline_preflight(nested_json(CONTRACT_DEPTH)).len() == 0
+    assert code_of(200, [], [], nested_json(CONTRACT_DEPTH), 200, nested_json(CONTRACT_DEPTH)) == 0
+    // One past: preflight rejects (pre-send in run_cli), exit 2.
+    assert baseline_preflight(nested_json(CONTRACT_DEPTH + 1)).len() > 0
+    assert code_of(200, [], [], nested_json(CONTRACT_DEPTH + 1), 200, nested_json(CONTRACT_DEPTH + 1)) == 2
+    assert baseline_preflight(nested_json(65)).len() > 0
+    // Deep added response field still passes (comparator follows baseline).
+    let deep_extra = "{\"id\":42,\"extra\":${nested_json(100)}}"
+    assert code_of(200, [], [], "{\"id\":42}", 200, deep_extra) == 0
+}
+
+test "r4: baseline size preflight at processing limit" {
+    let pad = ""
+    let i: u64 = 0
+    while i < LIMIT {
+        pad.push("x")
+        i += 1
+    }
+    assert baseline_preflight("{\"pad\":\"$pad\"}").len() > 0
+    assert baseline_preflight("{\"id\":42}").len() == 0
+}
+
+fn wide_json(n: u64, drift_at: i64) -> str {
+    let out = "{"
+    let i: u64 = 0
+    while i < n {
+        if i > 0 {
+            out.push(",")
+        }
+        if i.to_i64() == drift_at {
+            out.push("\"k${std.text.show(i)}\":\"drift\"")
+        } else {
+            out.push("\"k${std.text.show(i)}\":${std.text.show(i)}")
+        }
+        i += 1
+    }
+    out.push("}")
+    out
+}
+
+test "r4: wide baseline compare indexed semantics exact" {
+    let base = wide_json(20000, -1)
+    assert code_of(200, [], [], base.clone(), 200, base.clone()) == 0
+    // type drift at the last key still fails
+    assert code_of(200, [], [], base.clone(), 200, wide_json(20000, 19999)) == 1
+    // missing last key still fails
+    assert code_of(200, [], [], base.clone(), 200, wide_json(19999, -1)) == 1
+    // added field passes, value change passes
+    let added = wide_json(20001, -1)
+    assert code_of(200, [], [], base.clone(), 200, added) == 0
+}
+
+test "prop r4: baseline depth boundary always consistent" (seed: u64, mut t: std.Tape) {
+    let d = 55 + t.pick(20)
+    let base = nested_json(d)
+    let pre_ok = baseline_preflight(base.clone()).len() == 0
+    let code = code_of(200, [], [], base.clone(), 200, base.clone())
+    // preflight accepts exactly when comparison can complete (pass),
+    // rejects exactly when evaluate is exit 2 — never accept-then-2.
+    assert pre_ok == (code == 0)
+}
+
+test "prop r4: wide compare drift position always caught" (seed: u64, mut t: std.Tape) {
+    let n = 100 + t.pick(900)
+    let at = t.pick(n)
+    assert code_of(200, [], [], wide_json(n, -1), 200, wide_json(n, at.to_i64())) == 1
+    assert code_of(200, [], [], wide_json(n, -1), 200, wide_json(n, -1)) == 0
 }

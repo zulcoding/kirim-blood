@@ -386,6 +386,48 @@ def main():
                              '[expect]\n"" = "unexpected"\n'),
                   "--env", "demo"], 2, want_in_stdout="unknown expect field")
 
+            # --- Sol R4 regressions (88/100 HOLD) ---
+            # P2 baseline deeper than comparator limit: pre-send exit 2, zero hits
+            with open(os.path.join(tmp, "contracts", "deep65.json"), "w") as f:
+                f.write("[" * 65 + "1" + "]" * 65)
+            before = hits()
+            case("deep65 baseline pre-send error",
+                 ["run", raw_req("deeppost", 'version = 1\nname = "deeppost"\nmethod = "POST"\n'
+                                            'url = "{{baseUrl}}/v1/clubs/42"\nbody = "x"\n\n'
+                                            '[expect]\nstatus = 200\nbaseline = "contracts/deep65.json"\n'),
+                  "--env", "demo"], 2, want_in_stdout="depth")
+            after = hits()
+            ok = after == before
+            results.append(("deep65 baseline zero requests sent", 0, after - before, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  deep65 baseline zero requests sent: hits {before}->{after}")
+
+            # Audit: baseline over processing LIMIT also pre-send, zero hits
+            with open(os.path.join(tmp, "contracts", "huge.json"), "w") as f:
+                f.write('{"id": 42, "pad": "' + "x" * 2097152 + '"}')
+            before = hits()
+            case("huge baseline pre-send error",
+                 ["run", raw_req("hugepost", 'version = 1\nname = "hugepost"\nmethod = "POST"\n'
+                                            'url = "{{baseUrl}}/v1/clubs/42"\nbody = "x"\n\n'
+                                            '[expect]\nstatus = 200\nbaseline = "contracts/huge.json"\n'),
+                  "--env", "demo"], 2, want_in_stdout="exceeds processing limit")
+            after = hits()
+            ok = after == before
+            results.append(("huge baseline zero requests sent", 0, after - before, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  huge baseline zero requests sent: hits {before}->{after}")
+
+            # P2 wide baseline comparison indexed, not quadratic:
+            # 20k baseline keys vs 100k-key response (old: get_field scan per key)
+            with open(os.path.join(tmp, "contracts", "wide20k.json"), "w") as f:
+                f.write("{" + ",".join('"k%d":%d' % (i, i) for i in range(20000)) + "}")
+            t0 = time.time()
+            code, out, err = run(["run", req("widebase", "/v1/clubs/many-keys",
+                                             '[expect]\nstatus = 200\nbaseline = "contracts/wide20k.json"\n'),
+                                  "--env", "demo"])
+            secs = time.time() - t0
+            ok = code == 0 and secs < 5
+            results.append(("wide baseline compare fast", 0, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  wide baseline compare fast: exit {code} in {secs:.2f}s")
+
             # deterministic JSON report: 10 identical repeats
             outs = set()
             codes = set()

@@ -82,6 +82,8 @@ baseUrl = "http://127.0.0.1:18231"
   `type`/`baseline`/auth, invalid JSON Pointers (bad `~` escape,
   non-canonical array index like `00`/`+0`), and empty/invalid
   baselines are config errors (exit 2) rejected before sending.
+  Baseline preflight enforces the exact comparator limits (size
+  ≤ 2 MiB, depth ≤ 64, duplicate keys) before transport.
   Contract keys are compared fully decoded (unicode escapes and
   literal backslashes included); comparison depth over 64 is
   incomplete (exit 2), not drift. A status-only check does not decode
@@ -98,7 +100,7 @@ baseUrl = "http://127.0.0.1:18231"
 
 ## Acceptance (slice 0, measured 2026-12-27)
 
-`blood test`: 49/49 golden + regression fixtures pass (status/type
+`blood test`: 54/54 golden + regression fixtures pass (status/type
 checks, nested + array pointers, contract identical/reordered/
 value-change/added/missing/type-change/null/nested/array/empty,
 invalid JSON and baseline, expansion, secret scrub, plus Sol R1
@@ -108,12 +110,16 @@ Sol R2 regressions: early-error redaction, unicode pointers, empty
 TOML keys, duplicate decoded JSON keys, status-only size limit,
 expansion cap on final literal, plus Sol R3 regressions:
 path=secret pre-secret redaction, sorted duplicate-key scan,
-empty-key-alone).
+empty-key-alone, plus Sol R4 regressions: baseline depth/size
+preflight matching comparator limits, indexed wide-baseline
+comparison).
 
-`python3 smoke.py` against the loopback fixture server: **50/50 pass**
-(16 slice-0 acceptance + 20 Sol R1 + 6 Sol R2 + 8 Sol R3 regression
-cases; 100k-key duplicate scan 0.08s, was ~21s quadratic;
-duplicate baseline rejected pre-transport with zero requests sent)
+`python3 smoke.py` against the loopback fixture server: **55/55 pass**
+(16 slice-0 acceptance + 20 Sol R1 + 6 Sol R2 + 8 Sol R3 + 5 Sol R4
+regression cases; 100k-key duplicate scan 0.08s, was ~21s quadratic;
+duplicate/deep/oversize baselines rejected pre-transport with zero
+requests sent; wide identical baseline compare 20k keys median
+0.034s / 50k keys 0.067s end-to-end, was 7.0s / >25s quadratic)
 
 | Case | Exit |
 |---|---|
@@ -138,6 +144,7 @@ duplicate baseline rejected pre-transport with zero requests sent)
 | variable self-reference / nested missing | 2 (named) |
 | status-only non-UTF-8 body | 0 |
 | contract depth > 64 incomplete | 2 |
+| baseline depth > 64 or size > 2 MiB | 2 (pre-send, zero requests) |
 
 Measurements (Linux x86_64, Blood 0.0.24, `--release --opt 3`, shared
 machine — directional): binary **2,170,352 bytes**; startup
