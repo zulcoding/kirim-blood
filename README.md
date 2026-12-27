@@ -104,7 +104,13 @@ baseUrl = "http://127.0.0.1:18231"
   prefix (Sol R6). Expanded headers have a cumulative 128 KiB budget
   (names + values after `{{variable}}` expansion; excess is exit 2
   pre-send), expanded URL ≤64 KiB, bearer secret ≤8 KiB, expanded
-  body ≤1 MiB. Report semantics: `truncated` means stored `checks[]`
+  body ≤1 MiB. Byte and work budgets are threaded into variable
+  expansion itself (every append pre-checked, recursion gets only
+  the remaining budget), so a nested alias chain aborts exit 2
+  pre-send instead of trapping arena OOM (Sol R7). Redaction scrubs
+  encoded secret forms too: percent-encoding (upper/lower hex,
+  form + for space) and JSON escapes, in every report field and
+  transport diagnostic (Sol R7). Report semantics: `truncated` means stored `checks[]`
   omits diagnostics (cap 100) and totals may still be exact;
   `budget_exhausted: true` with `totals_exact: false` means the
   visit budget stopped counting and `passed`/`failed`/`checks_total`
@@ -121,7 +127,7 @@ baseUrl = "http://127.0.0.1:18231"
 
 ## Acceptance (slice 0, measured 2026-12-27)
 
-`blood test`: 64/64 golden + regression fixtures pass (status/type
+`blood test`: 68/68 golden + regression fixtures pass (status/type
 checks, nested + array pointers, contract identical/reordered/
 value-change/added/missing/type-change/null/nested/array/empty,
 invalid JSON and baseline, expansion, secret scrub, plus Sol R1
@@ -139,11 +145,14 @@ fields, bounded file reads, drift-total property test, plus Sol R6
 regressions: secret straddling 512B/1024B cutoffs redacted
 (property-tested at generated offsets), cumulative expanded-header
 limit, typed transport-error classification, budget-exhausted
-lower-bound totals).
+lower-bound totals, plus Sol R7 regressions: percent/form/JSON-
+escaped secret scrubbing (property-tested with generated
+reserved-char secrets), nested alias-chain expansion budget
+(property-tested result never exceeds byte budget)).
 
-`python3 smoke.py` against the loopback fixture server: **71/71 pass**
+`python3 smoke.py` against the loopback fixture server: **78/78 pass**
 (16 slice-0 acceptance + 20 Sol R1 + 6 Sol R2 + 8 Sol R3 + 5 Sol R4 + 6 Sol R5
-+ 10 Sol R6 regression cases; 100k-key duplicate scan 0.08s, was ~21s quadratic;
++ 10 Sol R6 + 7 Sol R7 regression cases; 100k-key duplicate scan 0.08s, was ~21s quadratic;
 duplicate/deep/oversize baselines rejected pre-transport with zero
 requests sent; wide identical baseline compare 20k keys median
 0.034s / 50k keys 0.067s end-to-end, was 7.0s / >25s quadratic)

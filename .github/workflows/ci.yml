@@ -5,6 +5,10 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  # Blood >=0.0.23 store/cache lives outside the checkout; caching
+  # .blood/ misses. Per-toolchain-version dir outside checkout.
+  BLOOD_CACHE_DIR: /tmp/blood-cache-v0.0.24
 jobs:
   checks:
     runs-on: ubuntu-24.04
@@ -13,6 +17,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/blood-cache-v0.0.24
+          key: blood-cache-v0.0.24-${{ hashFiles('package.blood', 'package.lock', 'main.blood') }}
+          restore-keys: blood-cache-v0.0.24-
       - name: Download pinned Blood 0.0.24
         run: |
           curl -fsSL -o blood.tar.gz \

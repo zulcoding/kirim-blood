@@ -41,6 +41,13 @@ const MAX_HEADERS: u64 = 256
 // single and expand() caps it at 1 MiB; neither accumulates.
 const MAX_EXPANDED_HEADERS: u64 = 131072
 const MAX_EXPANDED_URL: u64 = 65536
+// Total expansion work budget (bytes copied across one expand call,
+// threaded through recursion and across headers): a 256-alias chain
+// resolving to 980,000 bytes copied quadratically and trapped arena
+// OOM at 256 MiB before the final-size check ran (Sol R7 P2). Every
+// append is charged before it happens; excess is exit 2 pre-send.
+const MAX_EXPAND_WORK: u64 = 16777216
+const MAX_EXPANDED_BODY: u64 = 1048576
 // Bearer secret from process env is otherwise unbounded; scrubbing
 // and header construction copy it. Real tokens are far below this.
 const MAX_SECRET: u64 = 8192
@@ -108,6 +115,8 @@ struct ExpandResult {
     value: str,
     error: str,
     budget: u64,
+    // Remaining expansion work budget after this call.
+    work: u64,
 }
 
 fn pass_result(name: str, expected: str, actual: str) -> CheckResult {
@@ -118,11 +127,119 @@ fn fail_result(name: str, expected: str, actual: str) -> CheckResult {
     CheckResult { name: name.clone(), expected: expected.clone(), actual: actual.clone(), pass: false }
 }
 
+// Encoded forms of the secret are as sensitive as the literal: a
+// bearer containing +/= hidden literally but printed percent-encoded
+// in a query string is fully reversible (Sol R7 P1). Scrub every
+// encoding this program can surface: percent-encoding (upper/lower
+// hex, reserved-only and encode-every-byte), form encoding (space as
+// +, upper/lower), space-as-plus literal, and JSON string escapes
+// (quote/backslash/control, with and without \/ and \uXXXX for
+// non-ASCII). Base64 is never generated or echoed by Kirim, so no
+// base64 variant exists to scrub. Longest variants first so a short
+// variant cannot partially match inside a longer encoded form.
+fn hex_char(n: u64, upper: bool) -> str {
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    digits[n..n + 1].clone()
+}
+
+fn is_unreserved(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+}
+
+fn percent_encode(s: str, upper: bool, form: bool, encode_all: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if form && b == 32 {
+            out.push("+")
+        } else if !encode_all && is_unreserved(b) {
+            out.push(s[i..i + 1].clone())
+        } else {
+            out.push("%${hex_char((b / 16).to_u64(), upper)}${hex_char((b % 16).to_u64(), upper)}")
+        }
+        i += 1
+    }
+    out
+}
+
+fn json_escape(s: str, slash: bool, unicode: bool, upper: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i).to_u64()
+        // UTF-8 decode one codepoint (secret is valid UTF-8 str).
+        let width: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        let c: u64 = if width == 1 {
+            b
+        } else if width == 2 {
+            (b % 32) * 64 + (s.byte(i + 1).to_u64() % 64)
+        } else if width == 3 {
+            (b % 16) * 4096 + (s.byte(i + 1).to_u64() % 64) * 64 + (s.byte(i + 2).to_u64() % 64)
+        } else {
+            (b % 8) * 262144 + (s.byte(i + 1).to_u64() % 64) * 4096 + (s.byte(i + 2).to_u64() % 64) * 64 + (s.byte(i + 3).to_u64() % 64)
+        }
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if slash && c == 47 {
+            out.push("\\/")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c < 32 {
+            out.push("\\u00${hex_char(c / 16, upper)}${hex_char(c % 16, upper)}")
+        } else if unicode && c > 127 && c <= 65535 {
+            out.push("\\u${hex_char((c / 4096) % 16, upper)}${hex_char((c / 256) % 16, upper)}${hex_char((c / 16) % 16, upper)}${hex_char(c % 16, upper)}")
+        } else if unicode && c > 65535 {
+            let hi = 55296 + (c - 65536) / 1024
+            let lo = 56320 + (c - 65536) % 1024
+            out.push("\\u${hex_char((hi / 4096) % 16, upper)}${hex_char((hi / 256) % 16, upper)}${hex_char((hi / 16) % 16, upper)}${hex_char(hi % 16, upper)}\\u${hex_char((lo / 4096) % 16, upper)}${hex_char((lo / 256) % 16, upper)}${hex_char((lo / 16) % 16, upper)}${hex_char(lo % 16, upper)}")
+        } else {
+            out.push(s[i..i + width].clone())
+        }
+        i += width
+    }
+    out
+}
+
 fn scrub(text: str, secret: str) -> str {
     if secret.len() == 0 {
         return text.clone()
     }
-    text.replace(secret, "***")
+    let out = text.clone()
+    let variants: Vec<str> = [
+        percent_encode(secret, true, false, true),
+        percent_encode(secret, false, false, true),
+        json_escape(secret, true, true, true),
+        json_escape(secret, true, true, false),
+        json_escape(secret, false, true, true),
+        json_escape(secret, false, true, false),
+        json_escape(secret, true, false, true),
+        json_escape(secret, true, false, false),
+        json_escape(secret, false, false, true),
+        json_escape(secret, false, false, false),
+        percent_encode(secret, true, false, false),
+        percent_encode(secret, false, false, false),
+        percent_encode(secret, true, true, false),
+        percent_encode(secret, false, true, false),
+        secret.replace(" ", "+"),
+        secret.clone(),
+    ]
+    for v in variants {
+        if v.len() >= 2 {
+            out = out.replace(v, "***")
+        }
+    }
+    // Literal last-resort for 1-byte secrets (existing behavior).
+    if secret.len() == 1 {
+        out = out.replace(secret, "***")
+    }
+    out
 }
 
 // Byte-capped, UTF-8-boundary-safe truncation for stored diagnostics
@@ -630,35 +747,44 @@ fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str,
 
 // ---------- variables / env ----------
 
-fn expand_inner(text: str, names: Vec<str>, values: Vec<str>, stack: Vec<str>, budget: u64) -> ExpandResult {
+// Byte budget and work budget are threaded INTO expansion: every
+// append is checked against both before it happens, recursion gets
+// only the remaining byte budget, and names/values are borrowed
+// (cloning them per level copied every env value 256 times).
+// Checking final size after building is too late: intermediate
+// copies trap arena OOM first (Sol R7 P2).
+fn expand_inner(text: str, names: Vec<str>, values: Vec<str>, stack: Vec<str>, budget: u64, byte_budget: u64, work: u64) -> ExpandResult {
     let out = ""
     let rest = text.clone()
     let left = budget
+    let work_left = work
     while true {
         let start = try { rest.find("{{")? } catch { _ => {
-            out.push(rest.clone())
-            if out.len() > 1048576 {
-                return ExpandResult { ok: false, value: "", error: "variable expansion too large", budget: left }
+            if rest.len() > byte_budget - out.len() || rest.len() > work_left {
+                return ExpandResult { ok: false, value: "", error: "variable expansion too large", budget: left, work: work_left }
             }
-            return ExpandResult { ok: true, value: out, error: "", budget: left }
+            work_left -= rest.len()
+            out.push(rest.clone())
+            return ExpandResult { ok: true, value: out, error: "", budget: left, work: work_left }
         } }
-        out.push(rest[0..start].clone())
-        if out.len() > 1048576 {
-            return ExpandResult { ok: false, value: "", error: "variable expansion too large", budget: left }
+        if start > byte_budget - out.len() || start > work_left {
+            return ExpandResult { ok: false, value: "", error: "variable expansion too large", budget: left, work: work_left }
         }
+        work_left -= start
+        out.push(rest[0..start].clone())
         let tail = rest[start + 2..rest.len()].clone()
         let end_rel = try { tail.find("}}")? } catch { _ => {
-            return ExpandResult { ok: false, value: "", error: "unclosed variable reference", budget: left }
+            return ExpandResult { ok: false, value: "", error: "unclosed variable reference", budget: left, work: work_left }
         } }
         let var_name = tail[0..end_rel].clone().trim()
         if var_name.len() == 0 {
-            return ExpandResult { ok: false, value: "", error: "empty variable reference", budget: left }
+            return ExpandResult { ok: false, value: "", error: "empty variable reference", budget: left, work: work_left }
         }
         if stack.contains(var_name.clone()) {
-            return ExpandResult { ok: false, value: "", error: "variable expansion cycle: $var_name", budget: left }
+            return ExpandResult { ok: false, value: "", error: "variable expansion cycle: $var_name", budget: left, work: work_left }
         }
         if left == 0 {
-            return ExpandResult { ok: false, value: "", error: "variable expansion limit exceeded at: $var_name", budget: left }
+            return ExpandResult { ok: false, value: "", error: "variable expansion limit exceeded at: $var_name", budget: left, work: work_left }
         }
         left -= 1
         let value = ""
@@ -672,26 +798,36 @@ fn expand_inner(text: str, names: Vec<str>, values: Vec<str>, stack: Vec<str>, b
             i += 1
         }
         if !found {
-            return ExpandResult { ok: false, value: "", error: "missing required variable: $var_name (use --env)", budget: left }
+            return ExpandResult { ok: false, value: "", error: "missing required variable: $var_name (use --env)", budget: left, work: work_left }
         }
+        if value.len() > work_left {
+            return ExpandResult { ok: false, value: "", error: "variable expansion too large at: $var_name", budget: left, work: work_left }
+        }
+        work_left -= value.len()
         let inner_stack = stack.clone()
         inner_stack.push(var_name.clone())
-        let inner = expand_inner(value, names.clone(), values.clone(), inner_stack, left)
+        let inner = expand_inner(value, names, values, inner_stack, left, byte_budget - out.len(), work_left)
         if !inner.ok {
             return inner
         }
         left = inner.budget
-        out.push(inner.value.clone())
-        if out.len() > 1048576 {
-            return ExpandResult { ok: false, value: "", error: "variable expansion too large at: $var_name", budget: left }
+        work_left = inner.work
+        if inner.value.len() > byte_budget - out.len() || inner.value.len() > work_left {
+            return ExpandResult { ok: false, value: "", error: "variable expansion too large at: $var_name", budget: left, work: work_left }
         }
+        work_left -= inner.value.len()
+        out.push(inner.value.clone())
         rest = tail[end_rel + 2..tail.len()].clone()
     }
-    ExpandResult { ok: true, value: out, error: "", budget: left }
+    ExpandResult { ok: true, value: out, error: "", budget: left, work: work_left }
+}
+
+fn expand_budgeted(text: str, names: Vec<str>, values: Vec<str>, byte_budget: u64, work: u64) -> ExpandResult {
+    expand_inner(text, names, values, [], 1000, byte_budget, work)
 }
 
 fn expand(text: str, names: Vec<str>, values: Vec<str>) -> ExpandResult {
-    expand_inner(text, names, values, [], 1000)
+    expand_budgeted(text, names, values, MAX_EXPANDED_BODY, MAX_EXPAND_WORK)
 }
 
 struct ExpandedHeaders {
@@ -699,24 +835,31 @@ struct ExpandedHeaders {
     error: str,
 }
 
-// Expand every header value, enforcing the cumulative expanded
-// byte budget (names + values) as we go: the check runs after each
-// single expansion (itself capped at 1 MiB by expand), so arena
-// growth stops at the first header that crosses the budget instead
-// of after all 128 (Sol R6). Caller must not send on error.
+// Expand every header value with the remaining cumulative byte
+// budget threaded into expansion itself (names + values), plus one
+// shared work budget across all headers: a single nested chain
+// aborts inside expand before arena growth, not after a 980k value
+// was built (Sol R7 P2; cumulative cap itself Sol R6). Caller must
+// not send on error.
 fn expand_headers(header_names: Vec<str>, header_values: Vec<str>, names: Vec<str>, values: Vec<str>) -> ExpandedHeaders {
     let out: Vec<str> = []
     let total: u64 = 0
+    let work_left = MAX_EXPAND_WORK
     let hi: u64 = 0
     while hi < header_names.len() {
-        let hv = expand(header_values[hi], names, values)
+        if header_names[hi].len() > MAX_EXPANDED_HEADERS - total {
+            return ExpandedHeaders { values: [], error: "expanded headers exceed cumulative limit ${std.text.show(MAX_EXPANDED_HEADERS)} bytes" }
+        }
+        let remaining = MAX_EXPANDED_HEADERS - total - header_names[hi].len()
+        let hv = expand_budgeted(header_values[hi], names, values, remaining, work_left)
+        work_left = hv.work
         if !hv.ok {
+            if str_contains(hv.error.clone(), "too large") {
+                return ExpandedHeaders { values: [], error: "expanded headers exceed cumulative limit ${std.text.show(MAX_EXPANDED_HEADERS)} bytes" }
+            }
             return ExpandedHeaders { values: [], error: hv.error.clone() }
         }
         total += header_names[hi].len() + hv.value.len()
-        if total > MAX_EXPANDED_HEADERS {
-            return ExpandedHeaders { values: [], error: "expanded headers exceed cumulative limit ${std.text.show(MAX_EXPANDED_HEADERS)} bytes" }
-        }
         out.push(hv.value.clone())
         hi += 1
     }
@@ -1323,8 +1466,11 @@ fn run_cli(args: Vec<str>) -> u8
         }
     }
 
-    let url_expanded = expand(raw_url.clone(), names.clone(), values.clone())
+    let url_expanded = expand_budgeted(raw_url.clone(), names.clone(), values.clone(), MAX_EXPANDED_URL, MAX_EXPAND_WORK)
     if !url_expanded.ok {
+        if str_contains(url_expanded.error.clone(), "too large") {
+            return fail2(format, name, method_name, "", "expanded url exceeds limit ${std.text.show(MAX_EXPANDED_URL)} bytes", secret)?
+        }
         return fail2(format, name, method_name, raw_url.clone(), url_expanded.error.clone(), secret)?
     }
     let url = url_expanded.value.clone()
@@ -2011,4 +2157,102 @@ test "r6: budget exhausted totals are lower bounds flagged" {
     let out2 = report_json("drift", "GET", "http://x/clubs", 200, v2, "")
     assert str_contains(out2.clone(), "\"budget_exhausted\":false")
     assert str_contains(out2.clone(), "\"totals_exact\":true")
+}
+
+test "r7: percent-encoded secret scrubbed in every report field" {
+    let secret = "tok+en/with=chars and%space"
+    let enc_upper = "tok%2Ben%2Fwith%3Dchars%20and%25space"
+    let enc_lower = "tok%2ben%2fwith%3dchars%20and%25space"
+    let form_upper = "tok%2Ben%2Fwith%3Dchars+and%25space"
+    let form_lower = "tok%2ben%2fwith%3dchars+and%25space"
+    let url = "http://x/v1?token=$enc_upper&t2=$enc_lower&t3=$form_upper&t4=$form_lower"
+    let v = mk_verdict(1, [fail_result(enc_upper.clone(), enc_lower.clone(), form_upper.clone())], enc_lower.clone(), secret.clone())
+    let out = report_json(enc_upper.clone(), "GET", url.clone(), 401, v, secret.clone())
+    assert json_valid(out.clone())
+    assert !str_contains(out.clone(), secret.clone())
+    assert !str_contains(out.clone(), enc_upper.clone())
+    assert !str_contains(out.clone(), enc_lower.clone())
+    assert !str_contains(out.clone(), form_upper.clone())
+    assert !str_contains(out.clone(), form_lower.clone())
+    let text = report_text(enc_lower.clone(), "GET", url.clone(), 401, v, 1, secret.clone())
+    assert !str_contains(text.clone(), secret.clone())
+    assert !str_contains(text.clone(), enc_upper.clone())
+    assert !str_contains(text.clone(), enc_lower.clone())
+    assert !str_contains(text.clone(), form_upper.clone())
+    assert !str_contains(text.clone(), form_lower.clone())
+    // JSON-escaped and unicode-escaped forms too.
+    let secret2 = "a\"b\\c/dé🙂"
+    assert scrub("x a\\\"b\\\\c\\/d\\u00E9\\uD83D\\uDE42 y", secret2.clone()) == "x *** y"
+    assert scrub("x a\\\"b\\\\c/d\\u00e9\\ud83d\\ude42 y", secret2.clone()) == "x *** y"
+}
+
+test "prop r7: generated reserved-char secret encoded forms never leak" (seed: u64, mut t: std.Tape) {
+    let core = t.pick(1000000000)
+    let secret = "s${std.text.show(core)}+/= %&?#"
+    let enc = secret.replace("%", "%25").replace("+", "%2B").replace("/", "%2F").replace("=", "%3D").replace("&", "%26").replace("?", "%3F").replace("#", "%23").replace(" ", "%20")
+    let enc_lower = secret.replace("%", "%25").replace("+", "%2b").replace("/", "%2f").replace("=", "%3d").replace("&", "%26").replace("?", "%3f").replace("#", "%23").replace(" ", "%20")
+    let form = secret.replace("%", "%25").replace("+", "%2B").replace("/", "%2F").replace("=", "%3D").replace("&", "%26").replace("?", "%3F").replace("#", "%23").replace(" ", "+")
+    let url = "http://x/?a=$enc&b=$enc_lower&c=$form"
+    let v = mk_verdict(2, [], enc.clone(), secret.clone())
+    let out = report_json("r7", "GET", url.clone(), 0, v, secret.clone())
+    assert json_valid(out.clone())
+    assert !str_contains(out.clone(), secret.clone())
+    assert !str_contains(out.clone(), enc.clone())
+    assert !str_contains(out.clone(), enc_lower.clone())
+    assert !str_contains(out.clone(), form.clone())
+    let text = report_text("r7", "GET", url.clone(), 0, v, 0, secret.clone())
+    assert !str_contains(text.clone(), enc.clone())
+    assert !str_contains(text.clone(), enc_lower.clone())
+    assert !str_contains(text.clone(), form.clone())
+}
+
+test "r7: single nested header chain aborts inside expansion budget" {
+    // 64 aliases, each adds 4000 bytes: resolves to ~256k, over the
+    // 128KiB cumulative header budget. Must error from expansion
+    // itself, and a chain under budget still expands exactly.
+    let names: Vec<str> = ["v0"]
+    let values: Vec<str> = [repeat_str("x", 4000)]
+    let i: u64 = 1
+    while i < 64 {
+        names.push("v${std.text.show(i)}")
+        values.push("{{v${std.text.show(i - 1)}}}${repeat_str("x", 4000)}")
+        i += 1
+    }
+    let over = expand_headers(["h"], ["{{v63}}"], names.clone(), values.clone())
+    assert str_contains(over.error.clone(), "expanded headers")
+    let under = expand_headers(["h"], ["{{v7}}"], names.clone(), values.clone())
+    assert under.error.len() == 0
+    assert under.values[0].len() == 32000
+    // URL/body paths: byte budget threaded, work budget bounded.
+    let url_over = expand_budgeted("{{v63}}", names.clone(), values.clone(), MAX_EXPANDED_URL, MAX_EXPAND_WORK)
+    assert !url_over.ok
+    assert str_contains(url_over.error.clone(), "too large")
+    let body_over = expand("{{v63}}{{v63}}{{v63}}{{v63}}{{v63}}", names.clone(), values.clone())
+    assert !body_over.ok
+    let exact = expand_budgeted("{{v7}}", names.clone(), values.clone(), 32000, MAX_EXPAND_WORK)
+    assert exact.ok
+    assert exact.value.len() == 32000
+    let one_over = expand_budgeted("{{v7}}x", names.clone(), values.clone(), 32000, MAX_EXPAND_WORK)
+    assert !one_over.ok
+}
+
+test "prop r7: expansion result never exceeds byte budget" (seed: u64, mut t: std.Tape) {
+    let depth = 2 + t.pick(40)
+    let pad = 100 + t.pick(5000)
+    let budget = t.pick(200000)
+    let names: Vec<str> = ["v0"]
+    let values: Vec<str> = [repeat_str("y", pad)]
+    let i: u64 = 1
+    while i < depth {
+        names.push("v${std.text.show(i)}")
+        values.push("{{v${std.text.show(i - 1)}}}${repeat_str("y", pad)}")
+        i += 1
+    }
+    let r = expand_budgeted("{{v${std.text.show(depth - 1)}}}", names, values, budget, MAX_EXPAND_WORK)
+    if r.ok {
+        assert r.value.len() <= budget
+        assert r.value.len() == depth * pad
+    } else {
+        assert depth * pad > budget
+    }
 }

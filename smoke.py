@@ -601,6 +601,83 @@ def main():
             results.append(("expanded url/secret zero requests sent", 0, after - before, ok))
             print(f"{'PASS' if ok else 'FAIL'}  expanded url/secret zero requests sent: hits {before}->{after}")
 
+            # R7 P1 percent-encoded bearer in query: literal hidden
+            # is not enough, encoded forms are reversible. Upper,
+            # lower, and form (+ for space) in text + JSON, raw and
+            # parsed, plus transport-error diagnostic path.
+            import re as _re, urllib.parse as _up
+            r7_secret = "tok+en/with=chars and%space"
+            r7_enc = _up.quote(r7_secret, safe="")
+            r7_lower = _re.sub(r"%([0-9A-F]{2})", lambda m: "%" + m.group(1).lower(), r7_enc)
+            r7_form = _up.quote_plus(r7_secret, safe="")
+            r7_forms = [r7_secret, r7_enc, r7_lower, r7_form]
+            for fmt in ("text", "json"):
+                code, out, err = run(["run", raw_req(
+                    "r7enc", 'version = 1\nname = "r7enc"\nmethod = "GET"\n'
+                             f'url = "{{{{baseUrl}}}}/v1/clubs/42?token={r7_enc}&t2={r7_lower}&t3={r7_form}"\n\n'
+                             '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                    "--env", "demo", "--format", fmt], {"KIRIM_API_TOKEN": r7_secret})
+                ok = code in (1, 2) and all(f not in out + err for f in r7_forms)
+                if fmt == "json":
+                    try:
+                        ok = ok and all(secret_absent(json.loads(out), f, out, err) for f in r7_forms)
+                    except Exception:
+                        ok = False
+                results.append((f"percent-encoded bearer scrubbed {fmt}", code, code, ok))
+                print(f"{'PASS' if ok else 'FAIL'}  percent-encoded bearer scrubbed {fmt}: exit {code}")
+            # transport diagnostic echoes URL: encoded form scrubbed
+            r7_secret2 = "tok+en/with=chars%tok"
+            r7_enc2 = _up.quote(r7_secret2, safe="")
+            r7_lower2 = _re.sub(r"%([0-9A-F]{2})", lambda m: "%" + m.group(1).lower(), r7_enc2)
+            code, out, err = run(["run", raw_req(
+                "r7trans", 'version = 1\nname = "r7trans"\nmethod = "GET"\n'
+                           f'url = "http://127.0.0.1:18239/v1?token={r7_lower2}&t2={r7_enc2}"\n\n'
+                           '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                "--format", "json"], {"KIRIM_API_TOKEN": r7_secret2})
+            ok = code == 2 and "transport error" in out and all(
+                f not in out + err for f in (r7_secret2, r7_enc2, r7_lower2))
+            results.append(("percent-encoded bearer scrubbed transport diag", 2, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  percent-encoded bearer scrubbed transport diag: exit {code}")
+
+            # R7 P2 single nested header chain: 256 aliases resolving
+            # to ~980k must exit 2 pre-send under 256MiB, not trap 101.
+            with open(os.path.join(tmp, "environments", "chain.toml"), "w") as f:
+                f.write('[variables]\nbaseUrl = "http://127.0.0.1:18231"\n')
+                pad = "x" * 3830
+                f.write(f'v0 = "{pad}"\n')
+                for i in range(1, 256):
+                    f.write(f'v{i} = "{{{{v{i-1}}}}}{pad}"\n')
+            before = hits()
+            env = dict(os.environ); env.pop("KIRIM_API_TOKEN", None)
+            try:
+                p = subprocess.run([BIN, "run", raw_req(
+                    "chainhdr", 'version = 1\nname = "chainhdr"\nmethod = "GET"\n'
+                                'url = "{{baseUrl}}/v1/clubs/42"\n\n[headers]\nh = "{{v255}}"\n\n[expect]\nstatus = 200\n'),
+                    "--env", "chain", "--format", "json"],
+                    capture_output=True, text=True, cwd=ROOT, env=env,
+                    timeout=15, preexec_fn=limit_as)
+                code, out, err = p.returncode, p.stdout, p.stderr
+            except subprocess.TimeoutExpired:
+                code, out, err = -99, "", "TIMEOUT"
+            after = hits()
+            ok = code == 2 and "expanded headers" in out and after == before
+            results.append(("nested header chain budget pre-send", 2, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  nested header chain budget pre-send: exit {code} hits {before}->{after}")
+            # Same chain through URL and body paths: bounded exit 2.
+            before = hits()
+            case("nested url chain budget pre-send error",
+                 ["run", raw_req("chainurl", 'version = 1\nname = "chainurl"\nmethod = "GET"\n'
+                                             'url = "{{baseUrl}}/{{v255}}"\n\n[expect]\nstatus = 200\n'),
+                  "--env", "chain"], 2, want_in_stdout="expanded url exceeds limit")
+            case("nested body chain budget pre-send error",
+                 ["run", raw_req("chainbody", 'version = 1\nname = "chainbody"\nmethod = "POST"\n'
+                                              'url = "{{baseUrl}}/v1/clubs/42"\nbody = "{{v255}}{{v255}}"\n\n[expect]\nstatus = 200\n'),
+                  "--env", "chain"], 2, want_in_stdout="too large")
+            after = hits()
+            ok = after == before
+            results.append(("nested url/body chain zero requests sent", 0, after - before, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  nested url/body chain zero requests sent: hits {before}->{after}")
+
             # deterministic JSON report: 10 identical repeats
             outs = set()
             codes = set()
