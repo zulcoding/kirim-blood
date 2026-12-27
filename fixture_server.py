@@ -21,6 +21,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = os.environ.get("KIRIM_FIXTURE_TOKEN", "fixture-secret-token")
+HITS = {"n": 0}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -33,6 +34,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         p = self.path
+        if p == "/__hits":
+            self._send(200, ('{"hits":%d}' % HITS["n"]).encode())
+            return
+        HITS["n"] += 1
         if p == "/v1/clubs/42":
             self._send(200, b'{"id":42,"name":"Garuda","memberCount":18}')
         elif p == "/v1/clubs/string-count":
@@ -53,6 +58,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, b'{"id":42,"memberCount":18,"member\u0043ount":"18"}')
         elif p == "/v1/clubs/unicode":
             self._send(200, '{"é":{"🙂":7},"memberCount":18}'.encode())
+        elif p == "/v1/clubs/many-keys":
+            body = ("{" + ",".join('"k%d":%d' % (i, i) for i in range(100000)) + "}").encode()
+            self._send(200, body)
         elif p == "/v1/clubs/list":
             self._send(200, b'{"clubs":[{"name":"Garuda","memberCount":18}]}')
         elif p == "/v1/clubs/binary":
@@ -66,6 +74,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(401, b'{"error":"unauthorized"}')
         else:
             self._send(404, b'{"error":"not found"}')
+
+    do_POST = do_GET
 
     def log_message(self, *args):
         pass

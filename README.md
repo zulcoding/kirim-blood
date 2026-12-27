@@ -98,7 +98,7 @@ baseUrl = "http://127.0.0.1:18231"
 
 ## Acceptance (slice 0, measured 2026-12-27)
 
-`blood test`: 46/46 golden + regression fixtures pass (status/type
+`blood test`: 49/49 golden + regression fixtures pass (status/type
 checks, nested + array pointers, contract identical/reordered/
 value-change/added/missing/type-change/null/nested/array/empty,
 invalid JSON and baseline, expansion, secret scrub, plus Sol R1
@@ -106,10 +106,14 @@ regressions: invalid pointers/types, empty baseline, decoded contract
 keys, depth-incomplete, variable cycles, pre-encoding redaction, plus
 Sol R2 regressions: early-error redaction, unicode pointers, empty
 TOML keys, duplicate decoded JSON keys, status-only size limit,
-expansion cap on final literal).
+expansion cap on final literal, plus Sol R3 regressions:
+path=secret pre-secret redaction, sorted duplicate-key scan,
+empty-key-alone).
 
-`python3 smoke.py` against the loopback fixture server: **42/42 pass**
-(16 slice-0 acceptance + 20 Sol R1 + 6 Sol R2 regression cases)
+`python3 smoke.py` against the loopback fixture server: **50/50 pass**
+(16 slice-0 acceptance + 20 Sol R1 + 6 Sol R2 + 8 Sol R3 regression
+cases; 100k-key duplicate scan 0.08s, was ~21s quadratic;
+duplicate baseline rejected pre-transport with zero requests sent)
 
 | Case | Exit |
 |---|---|

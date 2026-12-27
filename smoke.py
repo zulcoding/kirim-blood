@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(ROOT, "kirim")
@@ -116,7 +117,7 @@ def main():
                  forbid_in_output="wrong-token-value")
             case("auth missing secret env error",
                  ["run", "requests/get-club-auth.toml", "--env", "demo"], 2,
-                 want_in_stdout="missing secret environment variable: KIRIM_API_TOKEN")
+                 want_in_stdout="missing secret environment variable")
             case("baseline contract pass",
                  ["run", "requests/get-club-contract.toml", "--env", "demo"], 0,
                  want_in_stdout="PASS  contract")
@@ -321,6 +322,69 @@ def main():
             case("status-only over-limit body error",
                  ["run", req("bigstatus", "/v1/clubs/big", '[expect]\nstatus = 200\n'),
                   "--env", "demo"], 2, want_in_stdout="exceeds processing limit")
+
+
+            # --- Sol R3 regressions (74/100 HOLD) ---
+            def hits():
+                with urllib.request.urlopen("http://127.0.0.1:18231/__hits", timeout=5) as r:
+                    return json.loads(r.read())["hits"]
+
+            # P1 bearer = request filename, pre-secret errors must not echo path
+            path_secret = "pathsecret-token-xyz"
+            for label, text in [
+                ("malformed toml", 'version = [\n[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n'),
+                ("extra auth key", 'version = 1\nurl = "{{baseUrl}}/v1/clubs/auth"\n\n[auth]\n'
+                                   'type = "bearer"\nsecret = "KIRIM_API_TOKEN"\nextra = "y"\n'),
+                ("missing secret env", 'version = 1\nurl = "{{baseUrl}}/v1/clubs/auth"\n\n[auth]\n'
+                                       'type = "bearer"\nsecret = "KIRIM_API_TOKEN"\n'),
+            ]:
+                ppath = os.path.join(tmp, "requests", path_secret + ".toml")
+                with open(ppath, "w") as f:
+                    f.write(text)
+                env = {} if label == "missing secret env" else {"KIRIM_API_TOKEN": path_secret}
+                code, out, err = run(["run", ppath, "--env", "demo", "--format", "json"], env)
+                try:
+                    ok = secret_absent(json.loads(out), path_secret, out, err)
+                except Exception:
+                    ok = False
+                results.append((f"path=secret {label} redacted", 2, code, ok and code == 2))
+                print(f"{'PASS' if ok and code == 2 else 'FAIL'}  path=secret {label} redacted: exit {code}")
+            code, out, err = run(["run", "requests/get-club.toml", "--" + path_secret],
+                                 {"KIRIM_API_TOKEN": path_secret})
+            ok = path_secret not in out + err and code == 2
+            results.append(("unknown option=secret not echoed", 2, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  unknown option=secret not echoed: exit {code}")
+
+            # P2 invalid baseline rejected pre-transport: zero requests sent
+            with open(os.path.join(tmp, "contracts", "dup2.json"), "w") as f:
+                f.write('{"id": 42, "\\u0069d": 43}')
+            before = hits()
+            case("dup baseline pre-send error",
+                 ["run", raw_req("duppost", 'version = 1\nname = "duppost"\nmethod = "POST"\n'
+                                            'url = "{{baseUrl}}/v1/clubs/42"\nbody = "x"\n\n'
+                                            '[expect]\nstatus = 200\nbaseline = "contracts/dup2.json"\n'),
+                  "--env", "demo"], 2, want_in_stdout="duplicate")
+            after = hits()
+            ok = after == before
+            results.append(("dup baseline zero requests sent", 0, after - before, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  dup baseline zero requests sent: hits {before}->{after}")
+
+            # P2 dup scan not quadratic: 100k keys well under old ~21s
+            t0 = time.time()
+            code, out, err = run(["run", req("manykeys", "/v1/clubs/many-keys",
+                                             '[expect]\nstatus = 200\n\n[[expect.json]]\n'
+                                             'pointer = "/k99999"\ntype = "number"\n'),
+                                  "--env", "demo"])
+            secs = time.time() - t0
+            ok = code == 0 and secs < 5
+            results.append(("many-keys dup scan fast", 0, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  many-keys dup scan fast: exit {code} in {secs:.2f}s")
+
+            # P3 empty key alone (no sibling typo) still config error
+            case("empty expect key alone config error",
+                 ["run", req("emptyalone", "/v1/clubs/500",
+                             '[expect]\n"" = "unexpected"\n'),
+                  "--env", "demo"], 2, want_in_stdout="unknown expect field")
 
             # deterministic JSON report: 10 identical repeats
             outs = set()

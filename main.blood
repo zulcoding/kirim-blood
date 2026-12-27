@@ -244,17 +244,29 @@ fn dup_key_scan(cur: std.json.Cursor, depth: u64) -> u8 {
     }
     let k = try { cur.kind()? } catch { _ => return 2 }
     if k is .Object {
+        // Sort decoded keys O(n log n): a linear contains() scan is
+        // quadratic (100k keys took ~21s). Deterministic, no hash DoS.
         let keys: Vec<str> = []
+        let values: Vec<std.json.Cursor> = []
         let c = cur
         while true {
             let f = try { c.next_field()? } catch { _ => return 2 }
             let field = f ?? break
             let key = field_key(field) ?? return 2
-            if keys.contains(key.clone()) {
+            keys.push(key)
+            values.push(field.value)
+        }
+        let sorted = keys.clone()
+        sorted.sort()
+        let i: u64 = 1
+        while i < sorted.len() {
+            if sorted[i] == sorted[i - 1] {
                 return 1
             }
-            keys.push(key)
-            let sub = dup_key_scan(field.value, depth + 1)
+            i += 1
+        }
+        for value in values {
+            let sub = dup_key_scan(value, depth + 1)
             if sub != 0 {
                 return sub
             }
@@ -660,7 +672,7 @@ fn run_cli(args: Vec<str>) -> u8
         return 0
     }
     if args[0] != "run" && args[0] != "check" {
-        std.sys.Stdio.eprintln("unknown command: ${args[0]}")
+        std.sys.Stdio.eprintln("unknown command")
         std.sys.Stdio.write_out(usage())?
         return 2
     }
@@ -680,63 +692,63 @@ fn run_cli(args: Vec<str>) -> u8
             format = args[i + 1].clone()
             i += 2
         } else {
-            std.sys.Stdio.eprintln("unknown option: ${args[i]}")
+            std.sys.Stdio.eprintln("unknown option")
             return 2
         }
     }
     if format != "text" && format != "json" {
-        std.sys.Stdio.eprintln("unknown format: $format")
+        std.sys.Stdio.eprintln("unknown format")
         return 2
     }
 
     let req_text = try { std.sys.Fs.read_text(request_path.clone())? } catch { _ => {
-        return fail2(format, request_path.clone(), "", "", "cannot read request file: $request_path", "")?
+        return fail2(format, "request", "", "", "cannot read request file", "")?
     } }
     let doc = try { toml.parse(req_text)? } catch { e => {
-        return fail2(format, request_path.clone(), "", "", "invalid TOML in $request_path at line ${std.text.show(e.line)}", "")?
+        return fail2(format, "request", "", "", "invalid TOML in request file at line ${std.text.show(e.line)}", "")?
     } }
     // auth: if declared, it must be complete — never send unauthenticated.
     let secret = ""
     let has_auth = false
     if doc.get("auth") is .Some(auth) {
         if !is_table(auth) {
-            return fail2(format, request_path.clone(), "", "", "auth must be a table, got ${toml_kind_name(auth)}", "")?
+            return fail2(format, "request", "", "", "auth must be a table, got ${toml_kind_name(auth)}", "")?
         }
         let bad_auth = unknown_key(auth, ["type", "secret"])
         if bad_auth is .Some(bad_name) {
-            return fail2(format, request_path.clone(), "", "", "unknown auth field (name redacted)", "")?
+            return fail2(format, "request", "", "", "unknown auth field (name redacted)", "")?
         }
         let auth_type = ""
         if auth.get("type") is .Some(atv) {
             if atv is .Str { v: ats } {
                 auth_type = ats.clone()
             } else {
-                return fail2(format, request_path.clone(), "", "", "auth.type must be a string, got ${toml_kind_name(atv)}", "")?
+                return fail2(format, "request", "", "", "auth.type must be a string, got ${toml_kind_name(atv)}", "")?
             }
         } else {
-            return fail2(format, request_path.clone(), "", "", "auth.type is required", "")?
+            return fail2(format, "request", "", "", "auth.type is required", "")?
         }
         if auth_type != "bearer" {
-            return fail2(format, request_path.clone(), "", "", "unsupported auth type (only bearer)", "")?
+            return fail2(format, "request", "", "", "unsupported auth type (only bearer)", "")?
         }
         let secret_name = ""
         if auth.get("secret") is .Some(snv) {
             if snv is .Str { v: sns } {
                 secret_name = sns.clone()
             } else {
-                return fail2(format, request_path.clone(), "", "", "auth.secret must be a string env-var name, got ${toml_kind_name(snv)}", "")?
+                return fail2(format, "request", "", "", "auth.secret must be a string env-var name, got ${toml_kind_name(snv)}", "")?
             }
         } else {
-            return fail2(format, request_path.clone(), "", "", "auth.secret is required (env-var name)", "")?
+            return fail2(format, "request", "", "", "auth.secret is required (env-var name)", "")?
         }
         if secret_name.trim().len() == 0 {
-            return fail2(format, request_path.clone(), "", "", "auth.secret must not be empty", "")?
+            return fail2(format, "request", "", "", "auth.secret must not be empty", "")?
         }
         secret = std.sys.Env.var(secret_name.clone()) ?? {
-            return fail2(format, request_path.clone(), "", "", "missing secret environment variable: $secret_name", "")?
+            return fail2(format, "request", "", "", "missing secret environment variable", "")?
         }
         if secret.len() == 0 {
-            return fail2(format, request_path.clone(), "", "", "missing secret environment variable: $secret_name (empty)", "")?
+            return fail2(format, "request", "", "", "missing secret environment variable (empty)", "")?
         }
         has_auth = true
     }
@@ -745,26 +757,26 @@ fn run_cli(args: Vec<str>) -> u8
     // the credential must never be echoed verbatim.
     let bad_top = unknown_key(doc, ["version", "name", "method", "url", "body", "headers", "auth", "expect"])
     if bad_top is .Some(bad_name) {
-        return fail2(format, request_path.clone(), "", "", "unknown request field: $bad_name", secret)?
+        return fail2(format, "request", "", "", "unknown request field: $bad_name", secret)?
     }
 
     if doc.get("version") is .Some(vv) {
         if vv is .Int { v: vn } {
             if vn != 1 {
-                return fail2(format, request_path.clone(), "", "", "unsupported request version: ${std.text.show(vn)} (expected 1)", secret)?
+                return fail2(format, "request", "", "", "unsupported request version: ${std.text.show(vn)} (expected 1)", secret)?
             }
         } else {
-            return fail2(format, request_path.clone(), "", "", "version must be integer 1, got ${toml_kind_name(vv)}", secret)?
+            return fail2(format, "request", "", "", "version must be integer 1, got ${toml_kind_name(vv)}", secret)?
         }
     } else {
-        return fail2(format, request_path.clone(), "", "", "version is required (expected version = 1)", secret)?
+        return fail2(format, "request", "", "", "version is required (expected version = 1)", secret)?
     }
-    let name = request_path.clone()
+    let name = "request"
     if doc.get("name") is .Some(nv) {
         if nv is .Str { v: ns } {
             name = ns.clone()
         } else {
-            return fail2(format, request_path.clone(), "", "", "name must be a string, got ${toml_kind_name(nv)}", secret)?
+            return fail2(format, "request", "", "", "name must be a string, got ${toml_kind_name(nv)}", secret)?
         }
     }
     let method_name = "GET"
@@ -806,10 +818,10 @@ fn run_cli(args: Vec<str>) -> u8
     if env_name.len() > 0 {
         let env_path = "$root/environments/$env_name.toml"
         let env_text = try { std.sys.Fs.read_text(env_path.clone())? } catch { _ => {
-            return fail2(format, name, method_name, "", "cannot read environment file: $env_path", secret)?
+            return fail2(format, name, method_name, "", "cannot read environment file", secret)?
         } }
         let env_doc = try { toml.parse(env_text)? } catch { e => {
-            return fail2(format, name, method_name, "", "invalid TOML in $env_path at line ${std.text.show(e.line)}: ${e.msg}", secret)?
+            return fail2(format, name, method_name, "", "invalid TOML in environment file at line ${std.text.show(e.line)}", secret)?
         } }
         let bad_env = unknown_key(env_doc, ["name", "variables"])
         if bad_env is .Some(bad_name) {
@@ -907,14 +919,23 @@ fn run_cli(args: Vec<str>) -> u8
                 }
                 let bpath = if bs.starts_with("/") { bs.clone() } else { "$root/$bs" }
                 baseline = try { std.sys.Fs.read_text(bpath.clone())? } catch { _ => {
-                    return fail2(format, name, method_name, "", "cannot read baseline contract: $bpath", secret)?
+                    return fail2(format, name, method_name, "", "cannot read baseline contract", secret)?
                 } }
                 baseline_declared = true
                 if baseline.trim().len() == 0 {
-                    return fail2(format, name, method_name, "", "baseline contract is empty: $bpath", secret)?
+                    return fail2(format, name, method_name, "", "baseline contract is empty", secret)?
                 }
                 if !json_valid(baseline.clone()) {
-                    return fail2(format, name, method_name, "", "baseline contract is not valid JSON: $bpath", secret)?
+                    return fail2(format, name, method_name, "", "baseline contract is not valid JSON", secret)?
+                }
+                // Validate fully pre-transport: an invalid baseline must
+                // never cause a request to be sent (POST side effects).
+                let base_scan = dup_key_scan(std.json.Cursor.new(std.bytes.of_str(baseline.clone())), 0)
+                if base_scan == 1 {
+                    return fail2(format, name, method_name, "", "baseline contract has duplicate JSON object keys", secret)?
+                }
+                if base_scan == 2 {
+                    return fail2(format, name, method_name, "", "baseline contract depth exceeds scan limit or undecodable key", secret)?
                 }
             } else {
                 return fail2(format, name, method_name, "", "expect.baseline must be a string path, got ${toml_kind_name(bv)}", secret)?
@@ -1270,4 +1291,53 @@ test "r2: empty toml key is unknown key" {
     let ok_doc = try { toml.parse("[expect]\nstatus = 200\n")? } catch { _ => return }
     let ok_exp = ok_doc.get("expect") ?? return
     assert unknown_key(ok_exp, ["status", "json", "baseline"]) is .None
+}
+
+// ---------- Sol R3 regressions ----------
+
+test "r3: empty toml key alone is unknown key" {
+    let doc = try { toml.parse("[expect]\n\"\" = \"unexpected\"\n")? } catch { _ => return }
+    let exp = doc.get("expect") ?? return
+    assert unknown_key(exp, ["status", "json", "baseline"]) is .Some(_)
+}
+
+test "r3: dup scan many keys sorted not quadratic" {
+    let body = "{"
+    let i: u64 = 0
+    while i < 20000 {
+        if i > 0 {
+            body.push(",")
+        }
+        body.push("\"k${std.text.show(i)}\":${std.text.show(i)}")
+        i += 1
+    }
+    body.push("}")
+    assert dup_key_scan(std.json.Cursor.new(std.bytes.of_str(body.clone())), 0) == 0
+    assert code_of(200, ["/k19999"], ["number"], "", 200, body.clone()) == 0
+    let dup = "{"
+    i = 0
+    while i < 20000 {
+        if i > 0 {
+            dup.push(",")
+        }
+        dup.push("\"k${std.text.show(i)}\":1")
+        i += 1
+    }
+    dup.push(",\"k0\":2}")
+    assert dup_key_scan(std.json.Cursor.new(std.bytes.of_str(dup)), 0) == 1
+}
+
+test "prop r3: path equal to secret never in report" (seed: u64, mut t: std.Tape) {
+    let secret = "p${t.ascii(14)}\"0\\z"
+    let path = "requests/$secret.toml"
+    let v = Verdict { code: 2, results: [], error: "invalid TOML in request file at line 1" }
+    let out = report_json("request", "", "", 0, v, secret.clone())
+    assert json_valid(out.clone())
+    assert !str_contains(out.clone(), secret.clone())
+    assert !str_contains(out.clone(), path)
+    // even if a caller passes the path as name, scrub removes the secret
+    let out2 = report_json(path.clone(), "", "", 0, v, secret.clone())
+    assert !str_contains(out2.clone(), secret.clone())
+    let text = report_text("request", "", "", 0, v, 0, secret.clone())
+    assert !str_contains(text, secret.clone())
 }
