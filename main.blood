@@ -420,12 +420,15 @@ fn scrub(text: str, secret: str) -> str {
     out
 }
 
-// Structural URL redaction for reports (Sol R9 P1): query values,
-// fragment, and userinfo password are ALWAYS redacted, auth or not,
-// at any encoding depth — a bearer double-encoded inside a nested
-// return_to callback URL is unrecoverable because the whole value
-// is gone, not pattern-matched. Query keys are preserved. scrub()
-// still runs afterwards as defense in depth for path/key/name.
+// Structural URL redaction for reports (Sol R9/R10 P1): the ENTIRE
+// query, fragment, and userinfo are ALWAYS omitted/redacted, auth
+// or not, at any encoding depth — a bearer double-encoded inside a
+// nested return_to callback URL, or after a semicolon inside a
+// query value (?api_key=prefix;<secret>=signature, which key-
+// preserving redaction printed as a "key"), is unrecoverable
+// because the whole query is gone, not pattern-matched. No query
+// keys or separators are preserved. scrub() still runs afterwards
+// as defense in depth for path/host/name/check fields.
 fn find_sub(s: str, needle: str) -> u64 {
     if needle.len() == 0 || needle.len() > s.len() {
         return s.len()
@@ -480,47 +483,21 @@ fn redact_url(url: str) -> str {
             m += 1
         }
         if at < main_part.len() {
-            let colon = main_part.len()
-            let n = scheme + 3
-            while n < at {
-                if main_part.byte(n) == 58 {
-                    colon = n
-                    break
-                }
-                n += 1
-            }
-            if colon < main_part.len() {
-                main_part = "${main_part[0..colon + 1]}***${main_part[at..main_part.len()]}"
-            }
+            // Whole userinfo omitted: username may itself be a
+            // credential/PII, not only the password.
+            main_part = "${main_part[0..scheme + 3]}***${main_part[at..main_part.len()]}"
         }
     }
-    // Query: preserve keys and separators, redact every value.
+    // Query: omit ENTIRE query (keys, values, separators) as ?***.
+    // Preserving keys leaked a secret after ';' inside a value.
     let q = find_sub(main_part, "?")
     if q >= main_part.len() {
         return "$main_part$frag"
     }
-    let out = "${main_part[0..q + 1]}"
-    let seg_start = q + 1
-    let j = q + 1
-    while j <= main_part.len() {
-        if j == main_part.len() || main_part.byte(j) == 38 || main_part.byte(j) == 59 {
-            if j > seg_start {
-                let seg = main_part[seg_start..j].clone()
-                let eq = find_sub(seg, "=")
-                if eq < seg.len() {
-                    out.push("${seg[0..eq + 1]}***")
-                } else {
-                    out.push("***")
-                }
-            }
-            if j < main_part.len() {
-                out.push(main_part[j..j + 1].clone())
-            }
-            seg_start = j + 1
-        }
-        j += 1
+    if q + 1 >= main_part.len() {
+        return "${main_part[0..q + 1]}$frag"
     }
-    "$out$frag"
+    "${main_part[0..q]}?***$frag"
 }
 
 // Byte-capped, UTF-8-boundary-safe truncation for stored diagnostics
@@ -2615,18 +2592,18 @@ test "r8: expansion error kind not misclassified by variable name" {
     assert str_contains(hdr_big.error.clone(), "cumulative")
 }
 
-test "r9: query values fragment userinfo always redacted keys preserved" {
+test "r10: whole query fragment userinfo always omitted" {
     assert redact_url("http://x/v1/clubs/42") == "http://x/v1/clubs/42"
-    assert redact_url("http://x/v1?page=2&api_key=hunter2") == "http://x/v1?page=***&api_key=***"
-    assert redact_url("http://x/v1?return_to=https%3A%2F%2Fcb%2Fdone%3Ftoken%3Dabc&page=2") == "http://x/v1?return_to=***&page=***"
-    assert redact_url("http://x/v1?bare&k=v;z=1") == "http://x/v1?***&k=***;z=***"
-    assert redact_url("http://x/v1?k=") == "http://x/v1?k=***"
+    assert redact_url("http://x/v1?page=2&api_key=hunter2") == "http://x/v1?***"
+    assert redact_url("http://x/v1?return_to=https%3A%2F%2Fcb%2Fdone%3Ftoken%3Dabc&page=2") == "http://x/v1?***"
+    assert redact_url("http://x/v1?bare&k=v;z=1") == "http://x/v1?***"
+    assert redact_url("http://x/v1?k=") == "http://x/v1?***"
     assert redact_url("http://x/v1?") == "http://x/v1?"
     assert redact_url("http://x/v1#access_token=abc") == "http://x/v1#***"
-    assert redact_url("http://x/v1?k=v#frag") == "http://x/v1?k=***#***"
-    assert redact_url("https://user:p%40ss@x/v1?k=v") == "https://user:***@x/v1?k=***"
-    assert redact_url("https://user@x/v1") == "https://user@x/v1"
-    assert redact_url("https://x:8443/v1?k=v") == "https://x:8443/v1?k=***"
+    assert redact_url("http://x/v1?k=v#frag") == "http://x/v1?***#***"
+    assert redact_url("https://user:p%40ss@x/v1?k=v") == "https://***@x/v1?***"
+    assert redact_url("https://user@x/v1") == "https://***@x/v1"
+    assert redact_url("https://x:8443/v1?k=v") == "https://x:8443/v1?***"
     // Report fields: double/triple-encoded nested bearer unrecoverable.
     let secret = "tok+en/with=chars%space"
     let dbl = "https%3A%2F%2Fcb.example%2Fdone%3Ftoken%3Dtok%252Ben%252Fwith%253Dchars%2525space"
@@ -2635,12 +2612,14 @@ test "r9: query values fragment userinfo always redacted keys preserved" {
     let v = mk_verdict(2, [], "transport error", secret.clone())
     let out = report_json("r9", "GET", url.clone(), 0, v, secret.clone())
     assert json_valid(out.clone())
-    assert str_contains(out.clone(), "return_to=***")
-    assert str_contains(out.clone(), "page=***")
+    assert str_contains(out.clone(), "?***")
+    assert !str_contains(out.clone(), "return_to")
+    assert !str_contains(out.clone(), "page")
     assert !str_contains(out.clone(), dbl.clone())
     assert !str_contains(out.clone(), "tok%252Ben")
     let text = report_text("r9", "GET", "http://x/v1?return_to=$tpl", 0, v, 0, secret.clone())
-    assert str_contains(text.clone(), "return_to=***")
+    assert str_contains(text.clone(), "?***")
+    assert !str_contains(text.clone(), "return_to")
     assert !str_contains(text.clone(), tpl.clone())
     // Nested encoding in path/name/check fields: scrub matcher depth.
     assert scrub("x tok%252Ben%252Fwith%253Dchars%2525space y", secret.clone()) == "x *** y"
@@ -2671,10 +2650,68 @@ test "prop r9: nested-encoded secret in query never recoverable" (seed: u64, mut
     let url = "http://x/v1?return_to=$enc&page=2"
     let v = mk_verdict(0, [], "", secret.clone())
     let out = report_json("r9p", "GET", url.clone(), 200, v, secret.clone())
-    assert str_contains(out.clone(), "return_to=***")
-    assert str_contains(out.clone(), "page=***")
+    assert str_contains(out.clone(), "?***")
+    assert !str_contains(out.clone(), "return_to")
     assert !str_contains(out.clone(), enc.clone())
     assert !str_contains(out.clone(), secret.clone())
     // Path form also scrubbed by nested matcher.
     assert scrub("http://x/$enc/end", secret.clone()) == "http://x/***/end"
+}
+
+test "r10: semicolon query secret not printed as key" {
+    let secret = "s3cr3t-semicolon-value"
+    assert redact_url("http://x/v1?api_key=prefix;$secret=signature") == "http://x/v1?***"
+    assert redact_url("http://x/v1?$secret&x=1;$secret") == "http://x/v1?***"
+    assert redact_url("http://x/v1?x=1#$secret") == "http://x/v1?***#***"
+    let v = mk_verdict(2, [], "transport error", secret.clone())
+    let out = report_json("r10", "GET", "http://x/v1?api_key=prefix;$secret=signature", 0, v, secret.clone())
+    assert json_valid(out.clone())
+    assert str_contains(out.clone(), "?***")
+    assert !str_contains(out.clone(), secret.clone())
+    assert !str_contains(out.clone(), "api_key")
+    let text = report_text("r10", "GET", "http://x/v1?api_key=prefix;$secret=signature", 0, v, 0, secret.clone())
+    assert str_contains(text.clone(), "?***")
+    assert !str_contains(text.clone(), secret.clone())
+    assert !str_contains(text.clone(), "api_key")
+}
+
+test "prop r10: secret anywhere in generated query unrecoverable" (seed: u64, mut t: std.Tape) {
+    let core = t.pick(1000000000)
+    let secret = "s${std.text.show(core)}+/=%&~;"
+    // Percent-encode every byte, nested layers 1-4.
+    let layers = 1 + t.pick(4)
+    let enc = ""
+    let i: u64 = 0
+    while i < secret.len() {
+        let b = secret.byte(i)
+        let pad = "%"
+        let l: u64 = 1
+        while l < layers {
+            pad.push("25")
+            l += 1
+        }
+        enc.push("$pad${hex_char((b / 16).to_u64(), true)}${hex_char((b % 16).to_u64(), false)}")
+        i += 1
+    }
+    // Secret literal/encoded as key, value, after ;, after &, bare.
+    let forms = [secret.clone(), enc.clone()]
+    let seps = ["=", "&", ";", "&x=", ";x=", "=prefix;", "=prefix&"]
+    let fi: u64 = 0
+    while fi < forms.len() {
+        let si: u64 = 0
+        while si < seps.len() {
+            let form = forms[fi].clone()
+            let sep = seps[si].clone()
+            let url = "http://x/v1?api_key$sep$form=signature&page=2"
+            assert redact_url(url.clone()) == "http://x/v1?***"
+            let v = mk_verdict(0, [], "", secret.clone())
+            let out = report_json("r10p", "GET", url.clone(), 200, v, secret.clone())
+            assert str_contains(out.clone(), "?***")
+            assert !str_contains(out.clone(), secret.clone())
+            assert !str_contains(out.clone(), enc.clone())
+            assert !str_contains(out.clone(), "api_key")
+            si += 1
+        }
+        fi += 1
+    }
 }

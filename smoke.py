@@ -734,7 +734,7 @@ def main():
 
             # R9 P1 double-encoded bearer via nested return_to URL:
             # one-layer decode leaks. Structural fix: query values
-            # always redacted in reports (keys preserved), transport
+            # always redacted in reports (whole query omitted), transport
             # errors never echo raw URL.
             r9_secret = "tok+en/with=chars%space"
             r9_inner = "https://cb.example/done?token=" + _up.quote(r9_secret, safe="")
@@ -748,7 +748,7 @@ def main():
                                 '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
                     "--env", "demo", "--format", fmt], {"KIRIM_API_TOKEN": r9_secret})
                 ok = code in (0, 1) and all(f not in out + err for f in r9_forms) \
-                    and "return_to=***" in out and "page=***" in out
+                    and "?***" in out and "return_to" not in out and "page" not in out
                 if fmt == "json":
                     try:
                         ok = ok and all(secret_absent(json.loads(out), f, out, err) for f in r9_forms)
@@ -761,7 +761,7 @@ def main():
                             f'url = "{{{{baseUrl}}}}/v1/clubs/42?return_to={r9_triple}"\n\n'
                             '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
                 "--env", "demo", "--format", "json"], {"KIRIM_API_TOKEN": r9_secret})
-            ok = code in (0, 1) and all(f not in out + err for f in r9_forms) and "return_to=***" in out
+            ok = code in (0, 1) and all(f not in out + err for f in r9_forms) and "?***" in out and "return_to" not in out
             results.append(("triple-encoded nested bearer query redacted json", code, code, ok))
             print(f"{'PASS' if ok else 'FAIL'}  triple-encoded nested bearer query redacted json: exit {code}")
             code, out, err = run(["run", raw_req(
@@ -770,7 +770,7 @@ def main():
                            '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
                 "--format", "json"], {"KIRIM_API_TOKEN": r9_secret})
             ok = code == 2 and "transport error" in out \
-                and all(f not in out + err for f in r9_forms) and "return_to=***" in out
+                and all(f not in out + err for f in r9_forms) and "?***" in out and "return_to" not in out
             results.append(("double-encoded nested bearer transport diag", 2, code, ok))
             print(f"{'PASS' if ok else 'FAIL'}  double-encoded nested bearer transport diag: exit {code}")
             # Query values redacted always, even without auth.
@@ -778,9 +778,43 @@ def main():
                 "r9plain", 'version = 1\nname = "r9plain"\nmethod = "GET"\n'
                            'url = "{{baseUrl}}/v1/clubs/42?api_key=hunter2value&page=2"\n\n[expect]\nstatus = 200\n'),
                 "--env", "demo", "--format", "json"])
-            ok = code in (0, 1) and "hunter2value" not in out + err and "api_key=***" in out
+            ok = code in (0, 1) and "hunter2value" not in out + err and "api_key" not in out and "?***" in out
             results.append(("query values redacted without auth", code, code, ok))
             print(f"{'PASS' if ok else 'FAIL'}  query values redacted without auth: exit {code}")
+
+            # R10 P1 semicolon query: ?api_key=prefix;<secret>=signature
+            # printed secret as preserved key. Whole query omitted.
+            r10_secret = "s3cr3t-semicolon-value"
+            for fmt in ("text", "json"):
+                code, out, err = run(["run", raw_req(
+                    "r10semi", 'version = 1\nname = "r10semi"\nmethod = "GET"\n'
+                               f'url = "{{{{baseUrl}}}}/v1/clubs/42?api_key=prefix;{r10_secret}=signature"\n\n'
+                               '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                    "--env", "demo", "--format", fmt], {"KIRIM_API_TOKEN": r10_secret})
+                ok = code in (0, 1) and r10_secret not in out + err and "api_key" not in out and "?***" in out
+                if fmt == "json":
+                    try:
+                        ok = ok and secret_absent(json.loads(out), r10_secret, out, err)
+                    except Exception:
+                        ok = False
+                results.append((f"semicolon query secret omitted {fmt}", code, code, ok))
+                print(f"{'PASS' if ok else 'FAIL'}  semicolon query secret omitted {fmt}: exit {code}")
+            code, out, err = run(["run", raw_req(
+                "r10trans", 'version = 1\nname = "r10trans"\nmethod = "GET"\n'
+                           f'url = "http://127.0.0.1:18239/v1?api_key=prefix;{r10_secret}=signature"\n\n'
+                           '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                "--format", "json"], {"KIRIM_API_TOKEN": r10_secret})
+            ok = code == 2 and "transport error" in out and r10_secret not in out + err and "api_key" not in out and "?***" in out
+            results.append(("semicolon query secret transport diag", 2, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  semicolon query secret transport diag: exit {code}")
+            # Secret as query key / bare segment, no auth: whole query gone.
+            code, out, err = run(["run", raw_req(
+                "r10key", 'version = 1\nname = "r10key"\nmethod = "GET"\n'
+                          f'url = "{{{{baseUrl}}}}/v1/clubs/42?{r10_secret}&x=1;{r10_secret}"\n\n[expect]\nstatus = 200\n'),
+                "--env", "demo", "--format", "json"])
+            ok = code in (0, 1) and r10_secret not in out + err and "?***" in out
+            results.append(("query key secret omitted without auth", code, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  query key secret omitted without auth: exit {code}")
 
             # deterministic JSON report: 10 identical repeats
             outs = set()
