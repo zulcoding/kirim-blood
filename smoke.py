@@ -428,6 +428,64 @@ def main():
             results.append(("wide baseline compare fast", 0, code, ok))
             print(f"{'PASS' if ok else 'FAIL'}  wide baseline compare fast: exit {code} in {secs:.2f}s")
 
+            # --- Sol R5 regressions (88/100 HOLD) ---
+            # P2 drift diagnostics bounded: 128 required fields x
+            # 10,000 empty objects = 1.28M mismatches, stored capped,
+            # total exact, truncated flagged, exit 1 (was arena OOM 101)
+            with open(os.path.join(tmp, "contracts", "base128.json"), "w") as f:
+                f.write('{"clubs":[{' + ",".join('"f%d":%d' % (i, i) for i in range(128)) + '}]}')
+            code, out, err = run(["run", req("drift128", "/v1/clubs/many-empty",
+                                             '[expect]\nstatus = 200\nbaseline = "contracts/base128.json"\n'),
+                                  "--env", "demo", "--format", "json"])
+            try:
+                parsed = json.loads(out)
+                ok = (code == 1 and parsed["failed"] == 1280000 and parsed["passed"] == 1
+                      and parsed["checks_total"] == 1280001 and parsed["truncated"] is True
+                      and len(parsed["checks"]) <= 100 and len(out) < 65536)
+            except Exception:
+                ok = False
+            results.append(("drift diagnostics bounded exact total", 1, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  drift diagnostics bounded exact total: exit {code}")
+
+            # P2 baseline size cap before full load: 300MiB sparse
+            # baseline exit 2 pre-send, zero hits (was arena OOM 101)
+            huge_path = os.path.join(tmp, "contracts", "huge300.json")
+            with open(huge_path, "wb") as f:
+                f.write(b'{"pad":"')
+                f.truncate(300 * 1024 * 1024)
+            before = hits()
+            case("300MiB baseline bounded-read pre-send error",
+                 ["run", raw_req("huge300post", 'version = 1\nname = "huge300post"\nmethod = "POST"\n'
+                                                'url = "{{baseUrl}}/v1/clubs/42"\nbody = "x"\n\n'
+                                                '[expect]\nstatus = 200\nbaseline = "contracts/huge300.json"\n'),
+                  "--env", "demo"], 2, want_in_stdout="exceeds processing limit")
+            after = hits()
+            ok = after == before
+            results.append(("300MiB baseline zero requests sent", 0, after - before, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  300MiB baseline zero requests sent: hits {before}->{after}")
+            os.remove(huge_path)
+
+            # Audit: oversize request/env files bounded-read exit 2, zero hits
+            big_req = os.path.join(tmp, "requests", "bigreq.toml")
+            with open(big_req, "wb") as f:
+                f.write(b'version = 1\n#')
+                f.truncate(3 * 1024 * 1024)
+            before = hits()
+            case("oversize request file bounded-read error",
+                 ["run", big_req, "--env", "demo"], 2,
+                 want_in_stdout="request file")
+            with open(os.path.join(tmp, "environments", "big.toml"), "wb") as f:
+                f.write(b'name = "big"\n#')
+                f.truncate(3 * 1024 * 1024)
+            case("oversize env file bounded-read error",
+                 ["run", req("bigenv", "/v1/clubs/42", '[expect]\nstatus = 200\n'),
+                  "--env", "big"], 2,
+                 want_in_stdout="environment file")
+            after = hits()
+            ok = after == before
+            results.append(("oversize request/env zero requests sent", 0, after - before, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  oversize request/env zero requests sent: hits {before}->{after}")
+
             # deterministic JSON report: 10 identical repeats
             outs = set()
             codes = set()

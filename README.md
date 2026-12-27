@@ -88,6 +88,18 @@ baseUrl = "http://127.0.0.1:18231"
   literal backslashes included); comparison depth over 64 is
   incomplete (exit 2), not drift. A status-only check does not decode
   the body, so a non-UTF-8 body cannot fail it.
+- Bounded everything (Sol R5): request/environment/baseline files are
+  read with a hard cap of LIMIT+1 bytes (stat + bounded `read_at`),
+  never fully loaded before the size check — a 300 MiB baseline is
+  exit 2 pre-send. Response bodies are capped at LIMIT+1 bytes at
+  transport. Stored diagnostics cap at 100 check results with exact
+  `passed`/`failed`/`checks_total` totals and a `truncated` flag in
+  the JSON report (128-field baseline × 10,000 empty objects =
+  1,280,000 mismatches counted exactly, 100 stored); diagnostic
+  fields and report strings are length-capped, contract comparison
+  has a 4M node-visit budget, and config caps apply (≤1000
+  `expect.json` checks, ≤256 headers, ≤1000 environment variables,
+  pointer ≤4096 bytes).
 - Contract comparison (`baseline`): baseline JSON structure is the
   contract. Required fields must exist with the same JSON type; value
   changes and added fields pass; missing fields, type changes and
@@ -100,7 +112,7 @@ baseUrl = "http://127.0.0.1:18231"
 
 ## Acceptance (slice 0, measured 2026-12-27)
 
-`blood test`: 54/54 golden + regression fixtures pass (status/type
+`blood test`: 60/60 golden + regression fixtures pass (status/type
 checks, nested + array pointers, contract identical/reordered/
 value-change/added/missing/type-change/null/nested/array/empty,
 invalid JSON and baseline, expansion, secret scrub, plus Sol R1
@@ -112,10 +124,12 @@ expansion cap on final literal, plus Sol R3 regressions:
 path=secret pre-secret redaction, sorted duplicate-key scan,
 empty-key-alone, plus Sol R4 regressions: baseline depth/size
 preflight matching comparator limits, indexed wide-baseline
-comparison).
+comparison, plus Sol R5 regressions: bounded drift diagnostics with
+exact totals, capped pointer checks, length-capped diagnostic
+fields, bounded file reads, drift-total property test).
 
-`python3 smoke.py` against the loopback fixture server: **55/55 pass**
-(16 slice-0 acceptance + 20 Sol R1 + 6 Sol R2 + 8 Sol R3 + 5 Sol R4
+`python3 smoke.py` against the loopback fixture server: **61/61 pass**
+(16 slice-0 acceptance + 20 Sol R1 + 6 Sol R2 + 8 Sol R3 + 5 Sol R4 + 6 Sol R5
 regression cases; 100k-key duplicate scan 0.08s, was ~21s quadratic;
 duplicate/deep/oversize baselines rejected pre-transport with zero
 requests sent; wide identical baseline compare 20k keys median
@@ -145,6 +159,8 @@ requests sent; wide identical baseline compare 20k keys median
 | status-only non-UTF-8 body | 0 |
 | contract depth > 64 incomplete | 2 |
 | baseline depth > 64 or size > 2 MiB | 2 (pre-send, zero requests) |
+| drift 128 fields × 10k empty objects | 1 (1,280,000 failed, 100 stored, truncated) |
+| 300 MiB baseline / oversize request or env file | 2 (bounded read, pre-send) |
 
 Measurements (Linux x86_64, Blood 0.0.24, `--release --opt 3`, shared
 machine — directional): binary **2,170,352 bytes**; startup
