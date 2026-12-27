@@ -816,6 +816,57 @@ def main():
             results.append(("query key secret omitted without auth", code, code, ok))
             print(f"{'PASS' if ok else 'FAIL'}  query key secret omitted without auth: exit {code}")
 
+            # R11 P1: URL-valued request name with encoded bearer in
+            # query payload leaked heading + JSON name. Comprehensive:
+            # every free-text field gets whole-query omission.
+            import base64 as _b64
+            r11_secret = "tok+en/with=chars%space"
+            r11_inner = "https://cb.example/done?token=" + _up.quote(r11_secret, safe="")
+            r11_payload = _up.quote(r11_inner, safe="")
+            r11_forms = [r11_secret, _up.quote(r11_secret, safe=""), r11_payload,
+                         _b64.b64encode(r11_secret.encode()).decode(),
+                         _b64.urlsafe_b64encode(r11_secret.encode()).decode(),
+                         r11_secret.encode().hex()]
+            for fmt in ("text", "json"):
+                code, out, err = run(["run", raw_req(
+                    "r11name", 'version = 1\n'
+                               f'name = "https://cb.example/done?payload={r11_payload}"\n'
+                               'method = "GET"\nurl = "{{baseUrl}}/v1/clubs/42"\n\n'
+                               '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                    "--env", "demo", "--format", fmt], {"KIRIM_API_TOKEN": r11_secret})
+                ok = code in (0, 1) and all(f not in out + err for f in r11_forms) \
+                    and "?***" in out and "payload" not in out
+                if fmt == "json":
+                    try:
+                        ok = ok and all(secret_absent(json.loads(out), f, out, err) for f in r11_forms)
+                    except Exception:
+                        ok = False
+                results.append((f"url-valued name query omitted {fmt}", code, code, ok))
+                print(f"{'PASS' if ok else 'FAIL'}  url-valued name query omitted {fmt}: exit {code}")
+            # Relative-URL name + base64/hex secret in name.
+            for label, nm in (("relative", f"/cb?token={_up.quote(r11_secret, safe='')}"),
+                              ("base64", "cb " + _b64.b64encode(r11_secret.encode()).decode()),
+                              ("hex", "cb " + r11_secret.encode().hex())):
+                code, out, err = run(["run", raw_req(
+                    "r11" + label, 'version = 1\n'
+                               f'name = "{nm}"\n'
+                               'method = "GET"\nurl = "{{baseUrl}}/v1/clubs/42"\n\n'
+                               '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                    "--env", "demo", "--format", "json"], {"KIRIM_API_TOKEN": r11_secret})
+                ok = code in (0, 1) and all(f not in out + err for f in r11_forms)
+                results.append((f"name {label} secret redacted json", code, code, ok))
+                print(f"{'PASS' if ok else 'FAIL'}  name {label} secret redacted json: exit {code}")
+            # Pointer (check label) carrying query payload.
+            code, out, err = run(["run", raw_req(
+                "r11ptr", 'version = 1\nname = "r11ptr"\nmethod = "GET"\n'
+                          'url = "{{baseUrl}}/v1/clubs/42"\n\n'
+                          '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'
+                          f'[[expect.json]]\npointer = "/cb?payload={r11_payload}"\ntype = "number"\n'),
+                "--env", "demo", "--format", "json"], {"KIRIM_API_TOKEN": r11_secret})
+            ok = code in (1, 2) and all(f not in out + err for f in r11_forms) and "payload" not in out
+            results.append(("pointer query payload omitted json", code, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  pointer query payload omitted json: exit {code}")
+
             # deterministic JSON report: 10 identical repeats
             outs = set()
             codes = set()

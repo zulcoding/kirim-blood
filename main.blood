@@ -500,6 +500,157 @@ fn redact_url(url: str) -> str {
     "${main_part[0..q]}?***$frag"
 }
 
+// ---------- free-text field inventory (Sol R11 P1) ----------
+// Every report output field, classified:
+//   safe (enum/number/constant): status, verdict, exit_code,
+//     passed, failed, checks_total, truncated, budget_exhausted,
+//     totals_exact, checks[].pass, usage/version text, stderr
+//     constants ("unknown command" etc. never echo argv).
+//   free-text echoing user/server input — ALL pass redact_text():
+//     name (request file), method (request file, pre-validation),
+//     url (request/env expansion; redact_url + redact_text),
+//     checks[].name (JSON pointer from config, or "contract <path>"
+//     built from baseline/response object keys),
+//     checks[].expected (config type / status number),
+//     checks[].actual (response kind names),
+//     error (constructed with variable names, field names,
+//     pointers, expansion diagnostics).
+// redact_text = scrub() decoded-span matching (literal, percent
+// any-case/any-subset/nested, form +, JSON escapes) + base64 /
+// base64url / hex encodings of the secret + whole-query/fragment/
+// userinfo omission for URL-shaped substrings ANYWHERE in the text
+// (absolute scheme:// spans via redact_url, plus bare ?query /
+// #fragment tokens for relative URLs). A secret hidden in a
+// callback URL placed in name/labels/diagnostics is therefore
+// unrecoverable regardless of encoding depth or field.
+fn replace_all(text: str, needle: str) -> str {
+    if needle.len() == 0 || needle.len() > text.len() {
+        return text.clone()
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if i + needle.len() <= text.len() && text[i..i + needle.len()] == needle {
+            out.push("***")
+            i += needle.len()
+        } else {
+            let width = utf8_width(text.byte(i))
+            out.push(text[i..i + width].clone())
+            i += width
+        }
+    }
+    out
+}
+
+fn b64_encode(data: str, url_safe: bool, pad: bool) -> str {
+    let alpha = if url_safe {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    } else {
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < data.len() {
+        let b0 = data.byte(i).to_u64()
+        let b1 = if i + 1 < data.len() { data.byte(i + 1).to_u64() } else { 0 }
+        let b2 = if i + 2 < data.len() { data.byte(i + 2).to_u64() } else { 0 }
+        out.push(alpha[b0 / 4..b0 / 4 + 1].clone())
+        out.push(alpha[(b0 % 4) * 16 + b1 / 16..(b0 % 4) * 16 + b1 / 16 + 1].clone())
+        if i + 1 < data.len() {
+            out.push(alpha[(b1 % 16) * 4 + b2 / 64..(b1 % 16) * 4 + b2 / 64 + 1].clone())
+        } else if pad {
+            out.push("=")
+        }
+        if i + 2 < data.len() {
+            out.push(alpha[b2 % 64..b2 % 64 + 1].clone())
+        } else if pad {
+            out.push("=")
+        }
+        i += 3
+    }
+    out
+}
+
+fn hex_encode(data: str, upper: bool) -> str {
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let out = ""
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data.byte(i).to_u64()
+        out.push(digits[b / 16..b / 16 + 1].clone())
+        out.push(digits[b % 16..b % 16 + 1].clone())
+        i += 1
+    }
+    out
+}
+
+fn is_url_delim(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 34 || b == 39
+        || b == 60 || b == 62 || b == 96 || b == 124 || b == 94
+        || b == 123 || b == 125 || b == 92
+}
+
+fn redact_text(text: str, secret: str) -> str {
+    let t = scrub(text, secret)
+    if secret.len() >= 4 {
+        t = replace_all(t, b64_encode(secret, false, true))
+        t = replace_all(t, b64_encode(secret, false, false))
+        t = replace_all(t, b64_encode(secret, true, true))
+        t = replace_all(t, b64_encode(secret, true, false))
+        t = replace_all(t, hex_encode(secret, false))
+        t = replace_all(t, hex_encode(secret, true))
+    }
+    // Pass 1: absolute URL spans anywhere in text -> redact_url.
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        if i + 2 < t.len() && t.byte(i) == 58 && t.byte(i + 1) == 47 && t.byte(i + 2) == 47 {
+            // Backtrack scheme already copied to out: find its start.
+            let s = out.len()
+            while s > 0 {
+                let c = out.byte(s - 1)
+                let scheme_char = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                    || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46
+                if !scheme_char {
+                    break
+                }
+                s -= 1
+            }
+            let scheme = out[s..out.len()].clone()
+            out = out[0..s].clone()
+            let j = i
+            while j < t.len() && !is_url_delim(t.byte(j)) {
+                j += 1
+            }
+            out.push(redact_url("$scheme${t[i..j]}"))
+            i = j
+        } else {
+            let width = utf8_width(t.byte(i))
+            out.push(t[i..i + width].clone())
+            i += width
+        }
+    }
+    // Pass 2: bare ?query / #fragment tokens (relative URLs).
+    let t2 = out.clone()
+    let out2 = ""
+    let k: u64 = 0
+    while k < t2.len() {
+        let c = t2.byte(k)
+        if (c == 63 || c == 35) && k + 1 < t2.len() && !is_url_delim(t2.byte(k + 1)) {
+            out2.push(if c == 63 { "?***" } else { "#***" })
+            k += 1
+            while k < t2.len() && !is_url_delim(t2.byte(k)) {
+                k += 1
+            }
+        } else {
+            let width = utf8_width(t2.byte(k))
+            out2.push(t2[k..k + width].clone())
+            k += width
+        }
+    }
+    out2
+}
+
 // Byte-capped, UTF-8-boundary-safe truncation for stored diagnostics
 // and report strings; deterministic marker. ALWAYS scrub before
 // truncating: truncating first can cut a secret straddling the
@@ -517,9 +668,9 @@ fn truncate_str(s: str, max: u64) -> str {
 
 fn capped_result(r: CheckResult, secret: str) -> CheckResult {
     CheckResult {
-        name: truncate_str(scrub(r.name, secret), MAX_DIAG_FIELD),
-        expected: truncate_str(scrub(r.expected, secret), MAX_DIAG_FIELD),
-        actual: truncate_str(scrub(r.actual, secret), MAX_DIAG_FIELD),
+        name: truncate_str(redact_text(r.name, secret), MAX_DIAG_FIELD),
+        expected: truncate_str(redact_text(r.expected, secret), MAX_DIAG_FIELD),
+        actual: truncate_str(redact_text(r.actual, secret), MAX_DIAG_FIELD),
         pass: r.pass,
     }
 }
@@ -539,7 +690,7 @@ fn verdict_from_acc(code: u8, acc: Acc, error: str, budget_exhausted: bool) -> V
     Verdict {
         code: code,
         results: acc.results.clone(),
-        error: truncate_str(scrub(error, acc.secret), 1024),
+        error: truncate_str(redact_text(error, acc.secret), 1024),
         passed_total: acc.passed,
         failed_total: acc.failed,
         truncated: acc.passed + acc.failed > acc.results.len(),
@@ -1309,15 +1460,15 @@ struct ReportJson {
 // cannot corrupt JSON numbers/structure. Report strings are also
 // length-capped after scrubbing so report size stays bounded.
 fn report_text(name: str, method: str, url: str, status: u64, v: Verdict, ms: u64, secret: str) -> str {
-    let out = "Kirim · ${truncate_str(scrub(name, secret), MAX_DIAG_FIELD)}\n${truncate_str(scrub(method, secret), 64)} ${truncate_str(scrub(redact_url(url), secret), MAX_POINTER)}\n"
+    let out = "Kirim · ${truncate_str(redact_text(name, secret), MAX_DIAG_FIELD)}\n${truncate_str(redact_text(method, secret), 64)} ${truncate_str(redact_text(redact_url(url), secret), MAX_POINTER)}\n"
     if status > 0 {
         out.push("HTTP ${std.text.show(status)} · ${std.text.show(ms)} ms\n\n")
     }
     for r in v.results {
         if r.pass {
-            out.push("PASS  ${scrub(r.name.clone(), secret)}  expected ${scrub(r.expected.clone(), secret)}  received ${scrub(r.actual.clone(), secret)}\n")
+            out.push("PASS  ${redact_text(r.name.clone(), secret)}  expected ${redact_text(r.expected.clone(), secret)}  received ${redact_text(r.actual.clone(), secret)}\n")
         } else {
-            out.push("FAIL  ${scrub(r.name.clone(), secret)}  expected ${scrub(r.expected.clone(), secret)}  received ${scrub(r.actual.clone(), secret)}\n")
+            out.push("FAIL  ${redact_text(r.name.clone(), secret)}  expected ${redact_text(r.expected.clone(), secret)}  received ${redact_text(r.actual.clone(), secret)}\n")
         }
     }
     if v.truncated {
@@ -1327,7 +1478,7 @@ fn report_text(name: str, method: str, url: str, status: u64, v: Verdict, ms: u6
         out.push("… visit budget exhausted: totals are lower bounds, not exact\n")
     }
     if v.error.len() > 0 {
-        out.push("ERROR ${scrub(v.error.clone(), secret)}\n")
+        out.push("ERROR ${redact_text(v.error.clone(), secret)}\n")
     }
     out.push("\n${std.text.show(v.passed_total)} passed · ${std.text.show(v.failed_total)} failed\n")
     out
@@ -1337,16 +1488,16 @@ fn report_json(name: str, method: str, url: str, status: u64, v: Verdict, secret
     let checks: Vec<CheckJson> = []
     for r in v.results {
         checks.push(CheckJson {
-            name: scrub(r.name.clone(), secret),
-            expected: scrub(r.expected.clone(), secret),
-            actual: scrub(r.actual.clone(), secret),
+            name: redact_text(r.name.clone(), secret),
+            expected: redact_text(r.expected.clone(), secret),
+            actual: redact_text(r.actual.clone(), secret),
             pass: r.pass,
         })
     }
     let report = ReportJson {
-        name: truncate_str(scrub(name, secret), MAX_DIAG_FIELD),
-        method: truncate_str(scrub(method, secret), 64),
-        url: truncate_str(scrub(redact_url(url), secret), MAX_POINTER),
+        name: truncate_str(redact_text(name, secret), MAX_DIAG_FIELD),
+        method: truncate_str(redact_text(method, secret), 64),
+        url: truncate_str(redact_text(redact_url(url), secret), MAX_POINTER),
         status: status,
         verdict: if v.code == 0 { "pass" } else if v.code == 1 { "fail" } else { "error" },
         exit_code: v.code.to_u64(),
@@ -1356,7 +1507,7 @@ fn report_json(name: str, method: str, url: str, status: u64, v: Verdict, secret
         truncated: v.truncated,
         budget_exhausted: v.budget_exhausted,
         totals_exact: !v.budget_exhausted,
-        error: scrub(v.error.clone(), secret),
+        error: redact_text(v.error.clone(), secret),
         checks: checks,
     }
     let out = std.json.encode(report)
@@ -2712,6 +2863,76 @@ test "prop r10: secret anywhere in generated query unrecoverable" (seed: u64, mu
             assert !str_contains(out.clone(), "api_key")
             si += 1
         }
+        fi += 1
+    }
+}
+
+test "r11: url-valued name and every free-text field redacted" {
+    let secret = "tok+en/with=chars%space"
+    let enc = "tok%2Ben%2Fwith%3Dchars%25space"
+    let payload = "https%3A%2F%2Fcb.example%2Fdone%3Ftoken%3Dtok%252Ben%252Fwith%253Dchars%2525space"
+    let cb = "https://cb.example/done?payload=$payload"
+    assert redact_text(cb.clone(), secret.clone()) == "https://cb.example/done?***"
+    assert redact_text("see $cb end", secret.clone()) == "see https://cb.example/done?*** end"
+    assert redact_text("/cb?token=$enc", secret.clone()) == "/cb?***"
+    assert redact_text("cb#token=$enc", secret.clone()) == "cb#***"
+    assert redact_text("https://user:$enc@cb.example/done?x=1", secret.clone()) == "https://***@cb.example/done?***"
+    // base64 / base64url / hex forms of the secret itself
+    let b64 = b64_encode(secret.clone(), false, true)
+    assert redact_text("cb $b64 end", secret.clone()) == "cb *** end"
+    let b64u = b64_encode(secret.clone(), true, false)
+    assert redact_text("cb $b64u end", secret.clone()) == "cb *** end"
+    let hx = hex_encode(secret.clone(), false)
+    assert redact_text("cb $hx end", secret.clone()) == "cb *** end"
+    // Every free-text position in both report formats.
+    let v = mk_verdict(1, [CheckResult { name: cb.clone(), expected: cb.clone(), actual: cb.clone(), pass: false }], cb.clone(), secret.clone())
+    let out = report_json(cb.clone(), cb.clone(), "http://x/v1?payload=$payload", 200, v, secret.clone())
+    assert json_valid(out.clone())
+    assert !str_contains(out.clone(), secret.clone())
+    assert !str_contains(out.clone(), enc.clone())
+    assert !str_contains(out.clone(), payload.clone())
+    assert !str_contains(out.clone(), "payload")
+    let text = report_text(cb.clone(), "GET", "http://x/v1", 200, v, 1, secret.clone())
+    assert !str_contains(text.clone(), secret.clone())
+    assert !str_contains(text.clone(), payload.clone())
+    assert !str_contains(text.clone(), "payload")
+    assert str_contains(text.clone(), "?***")
+}
+
+test "prop r11: secret in every free-text field unrecoverable" (seed: u64, mut t: std.Tape) {
+    let core = t.pick(1000000000)
+    let secret = "s${std.text.show(core)}+/=%&~;"
+    let layers = 1 + t.pick(4)
+    let enc = ""
+    let i: u64 = 0
+    while i < secret.len() {
+        let b = secret.byte(i)
+        let pad = "%"
+        let l: u64 = 1
+        while l < layers {
+            pad.push("25")
+            l += 1
+        }
+        enc.push("$pad${hex_char((b / 16).to_u64(), true)}${hex_char((b % 16).to_u64(), false)}")
+        i += 1
+    }
+    let forms = [secret.clone(), enc.clone(), b64_encode(secret.clone(), false, true),
+        b64_encode(secret.clone(), true, false), hex_encode(secret.clone(), true)]
+    let fi: u64 = 0
+    while fi < forms.len() {
+        let form = forms[fi].clone()
+        // name, check name/expected/actual, error, method, url path+query
+        let cb = "https://cb.example/done?payload=$form"
+        let v = mk_verdict(1, [CheckResult { name: cb.clone(), expected: form.clone(), actual: cb.clone(), pass: false }], cb.clone(), secret.clone())
+        let out = report_json(cb.clone(), form.clone(), "http://x/$form?payload=$form", 200, v, secret.clone())
+        assert json_valid(out.clone())
+        assert !str_contains(out.clone(), secret.clone())
+        assert !str_contains(out.clone(), form.clone())
+        assert !str_contains(out.clone(), "payload")
+        let text = report_text(cb.clone(), "GET", "http://x/v1", 200, v, 1, secret.clone())
+        assert !str_contains(text.clone(), secret.clone())
+        assert !str_contains(text.clone(), form.clone())
+        assert !str_contains(text.clone(), "payload")
         fi += 1
     }
 }
