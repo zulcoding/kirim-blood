@@ -53,6 +53,24 @@ def variant(tmp, name, url_path, status=200, extra_expect=""):
     return path
 
 
+def secret_absent(parsed, secret, *raws):
+    """Secret must not appear in any parsed string value or raw output.
+    (json.dumps(parsed) re-escapes quotes, so it cannot prove this.)"""
+    if any(secret in r for r in raws):
+        return False
+    stack = [parsed]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if secret in node:
+                return False
+        elif isinstance(node, dict):
+            stack.extend(node.keys()); stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return True
+
+
 def main():
     server = subprocess.Popen(
         [sys.executable, os.path.join(ROOT, "fixture_server.py"), "18231"],
@@ -132,7 +150,7 @@ def main():
                                  {"KIRIM_API_TOKEN": quote_secret})
             try:
                 parsed_q = json.loads(out)
-                q_ok = quote_secret not in json.dumps(parsed_q) and quote_secret not in out
+                q_ok = secret_absent(parsed_q, quote_secret, out, err)
             except Exception:
                 q_ok = False
             results.append(("quote bearer redacted in json", 1, code, q_ok and code == 1))
@@ -148,7 +166,7 @@ def main():
                                  {"KIRIM_API_TOKEN": quote_secret})
             try:
                 parsed_n = json.loads(out)
-                n_ok = quote_secret not in json.dumps(parsed_n) and quote_secret not in out
+                n_ok = secret_absent(parsed_n, quote_secret, out, err)
             except Exception:
                 n_ok = False
             results.append(("quote bearer in name field redacted", 0, code, n_ok and code == 0))
@@ -256,6 +274,53 @@ def main():
                  ["run", req("deep", "/v1/clubs/deep",
                              '[expect]\nstatus = 200\nbaseline = "contracts/deep.json"\n'),
                   "--env", "demo"], 2, want_in_stdout="depth")
+
+
+            # --- Sol R2 regressions (60/100 HOLD) ---
+            # P1 early error: unknown top-level field named = credential
+            early_secret = "early-error-secret-value"
+            early = raw_req("earlyleak", 'version = 1\nname = "earlyleak"\nmethod = "GET"\n'
+                                         'url = "{{baseUrl}}/v1/clubs/auth"\n'
+                                         '"%s" = "x"\n\n[auth]\ntype = "bearer"\n'
+                                         'secret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'
+                                         % early_secret)
+            code, out, err = run(["run", early, "--env", "demo", "--format", "json"],
+                                 {"KIRIM_API_TOKEN": early_secret})
+            try:
+                e_ok = secret_absent(json.loads(out), early_secret, out, err)
+            except Exception:
+                e_ok = False
+            results.append(("early unknown-field error redacted", 2, code, e_ok and code == 2))
+            print(f"{'PASS' if e_ok and code == 2 else 'FAIL'}  early unknown-field error redacted: exit {code}")
+
+            # P2 unicode JSON Pointer must not trap; report emitted
+            case("unicode pointer pass",
+                 ["run", req("unicodeptr", "/v1/clubs/unicode",
+                             '[expect]\nstatus = 200\n\n[[expect.json]]\n'
+                             'pointer = "/é/🙂"\ntype = "number"\n'),
+                  "--env", "demo", "--format", "json"], 0, want_in_stdout='"verdict":"pass"')
+
+            # P2 empty TOML key defeats strict validation
+            case("empty expect key config error",
+                 ["run", req("emptykey", "/v1/clubs/500",
+                             '[expect]\n"" = "unexpected"\nstauts = 200\n'),
+                  "--env", "demo"], 2, want_in_stdout="unknown expect field")
+
+            # P2 duplicate decoded JSON keys hide drift
+            case("duplicate decoded keys error",
+                 ["run", v("dupkeys", "/v1/clubs/dup-keys"), "--env", "demo"], 2,
+                 want_in_stdout="duplicate")
+            with open(os.path.join(tmp, "contracts", "dup.json"), "w") as f:
+                f.write('{"memberCount": 18, "member\\u0043ount": 19}')
+            case("duplicate baseline keys error",
+                 ["run", req("dupbase", "/v1/clubs/42",
+                             '[expect]\nstatus = 200\nbaseline = "contracts/dup.json"\n'),
+                  "--env", "demo"], 2, want_in_stdout="duplicate")
+
+            # P2 status-only still enforces 2MiB processing limit
+            case("status-only over-limit body error",
+                 ["run", req("bigstatus", "/v1/clubs/big", '[expect]\nstatus = 200\n'),
+                  "--env", "demo"], 2, want_in_stdout="exceeds processing limit")
 
             # deterministic JSON report: 10 identical repeats
             outs = set()

@@ -88,14 +88,16 @@ fn valid_pointer_syntax(pointer: str) -> bool {
     if !pointer.starts_with("/") {
         return false
     }
+    // Byte scan: ~, 0, 1 are ASCII and never appear inside a
+    // multi-byte UTF-8 sequence, so unicode segments are safe.
     let i: u64 = 0
     while i < pointer.len() {
-        if pointer[i..i + 1] == "~" {
+        if pointer.byte(i) == 126 {
             if i + 1 >= pointer.len() {
                 return false
             }
-            let next = pointer[i + 1..i + 2]
-            if next != "0" && next != "1" {
+            let next = pointer.byte(i + 1)
+            if next != 48 && next != 49 {
                 return false
             }
             i += 2
@@ -115,13 +117,13 @@ fn canonical_index(seg: str) -> bool {
     if seg.len() == 0 {
         return false
     }
-    if seg.len() > 1 && seg[0..1] == "0" {
+    if seg.len() > 1 && seg.byte(0) == 48 {
         return false
     }
     let i: u64 = 0
     while i < seg.len() {
-        let c = seg[i..i + 1]
-        if c < "0" || c > "9" {
+        let c = seg.byte(i)
+        if c < 48 || c > 57 {
             return false
         }
         i += 1
@@ -233,7 +235,48 @@ fn compare_contract(base: std.json.Cursor, actual: std.json.Cursor, path: str, d
     ContractResult { results: out, incomplete: false }
 }
 
-fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str, baseline_declared: bool, actual_status: u64, body: str) -> Verdict {
+// Duplicate decoded object keys make a body ambiguous: pointer lookup
+// and contract comparison could each see a different value. Scan the
+// whole document; 0 ok, 1 duplicate, 2 incomplete (depth/undecodable).
+fn dup_key_scan(cur: std.json.Cursor, depth: u64) -> u8 {
+    if depth > 128 {
+        return 2
+    }
+    let k = try { cur.kind()? } catch { _ => return 2 }
+    if k is .Object {
+        let keys: Vec<str> = []
+        let c = cur
+        while true {
+            let f = try { c.next_field()? } catch { _ => return 2 }
+            let field = f ?? break
+            let key = field_key(field) ?? return 2
+            if keys.contains(key.clone()) {
+                return 1
+            }
+            keys.push(key)
+            let sub = dup_key_scan(field.value, depth + 1)
+            if sub != 0 {
+                return sub
+            }
+        }
+        return 0
+    }
+    if k is .Array {
+        let c = cur
+        while true {
+            let e = try { c.next_elem()? } catch { _ => return 2 }
+            let elem = e ?? break
+            let sub = dup_key_scan(elem, depth + 1)
+            if sub != 0 {
+                return sub
+            }
+        }
+        return 0
+    }
+    0
+}
+
+fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str, baseline_declared: bool, actual_status: u64, body: str, body_bytes: u64) -> Verdict {
     let results: Vec<CheckResult> = []
     if exp_status >= 0 {
         results.push(CheckResult {
@@ -260,12 +303,33 @@ fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str,
     if baseline_declared && !json_valid(baseline.clone()) {
         return Verdict { code: 2, results: results, error: "baseline contract is not valid JSON" }
     }
-    let needs_json = pointers.len() > 0 || baseline_declared
-    if needs_json && body.len() > LIMIT {
-        return Verdict { code: 2, results: results, error: "response body ${std.text.show(body.len())} bytes exceeds processing limit ${std.text.show(LIMIT)}" }
+    // The documented processing limit applies to every check type,
+    // status-only included; body_bytes is the raw byte count even
+    // when the body was never decoded.
+    if body_bytes > LIMIT {
+        return Verdict { code: 2, results: results, error: "response body ${std.text.show(body_bytes)} bytes exceeds processing limit ${std.text.show(LIMIT)}" }
     }
+    let needs_json = pointers.len() > 0 || baseline_declared
     if needs_json && !json_valid(body.clone()) {
         return Verdict { code: 2, results: results, error: "response body is not valid JSON" }
+    }
+    if baseline_declared {
+        let base_scan = dup_key_scan(std.json.Cursor.new(std.bytes.of_str(baseline.clone())), 0)
+        if base_scan == 1 {
+            return Verdict { code: 2, results: results, error: "baseline contract has duplicate JSON object keys" }
+        }
+        if base_scan == 2 {
+            return Verdict { code: 2, results: results, error: "baseline contract depth exceeds scan limit or undecodable key" }
+        }
+    }
+    if needs_json {
+        let body_scan = dup_key_scan(std.json.Cursor.new(std.bytes.of_str(body.clone())), 0)
+        if body_scan == 1 {
+            return Verdict { code: 2, results: results, error: "response body has duplicate JSON object keys" }
+        }
+        if body_scan == 2 {
+            return Verdict { code: 2, results: results, error: "response body depth exceeds scan limit or undecodable key" }
+        }
     }
     let root = std.json.Cursor.new(std.bytes.of_str(body.clone()))
     let i: u64 = 0
@@ -314,9 +378,15 @@ fn expand_inner(text: str, names: Vec<str>, values: Vec<str>, stack: Vec<str>, b
     while true {
         let start = try { rest.find("{{")? } catch { _ => {
             out.push(rest.clone())
+            if out.len() > 1048576 {
+                return ExpandResult { ok: false, value: "", error: "variable expansion too large", budget: left }
+            }
             return ExpandResult { ok: true, value: out, error: "", budget: left }
         } }
         out.push(rest[0..start].clone())
+        if out.len() > 1048576 {
+            return ExpandResult { ok: false, value: "", error: "variable expansion too large", budget: left }
+        }
         let tail = rest[start + 2..rest.len()].clone()
         let end_rel = try { tail.find("}}")? } catch { _ => {
             return ExpandResult { ok: false, value: "", error: "unclosed variable reference", budget: left }
@@ -394,22 +464,26 @@ fn is_table(v: toml.Value) -> bool {
     false
 }
 
-// First unknown key in a table, or "" — strict v1 schema so a typo'd
-// check/auth key cannot silently drop a declaration.
-fn unknown_key(table: toml.Value, allowed: Vec<str>) -> str {
+// First unknown key in a table, or .None — strict v1 schema so a
+// typo'd check/auth key cannot silently drop a declaration. Option,
+// not "" sentinel: an empty key "" is itself an unknown key.
+fn unknown_key(table: toml.Value, allowed: Vec<str>) -> Option<str> {
     if table is .Table { entries: entries } {
         for e in entries {
             if !allowed.contains(e.key.clone()) {
-                return e.key.clone()
+                return .Some(e.key.clone())
             }
         }
     }
-    ""
+    .None
 }
 
 fn collect_vars(table: toml.Value, mut names: Vec<str>, mut values: Vec<str>) -> (Vec<str>, Vec<str>, str) {
     if table is .Table { entries: entries } {
         for e in entries {
+            if e.key.len() == 0 {
+                return (names.clone(), values.clone(), "environment variable name must not be empty")
+            }
             if value_to_str(e.value) is .Some(s) {
                 names.push(e.key.clone())
                 values.push(s)
@@ -425,7 +499,7 @@ fn collect_vars(table: toml.Value, mut names: Vec<str>, mut values: Vec<str>) ->
 fn dirname(path: str) -> str {
     let i = path.len()
     while i > 0 {
-        if path[i - 1..i] == "/" {
+        if path.byte(i - 1) == 47 {
             return path[0..i - 1].clone()
         }
         i -= 1
@@ -619,14 +693,8 @@ fn run_cli(args: Vec<str>) -> u8
         return fail2(format, request_path.clone(), "", "", "cannot read request file: $request_path", "")?
     } }
     let doc = try { toml.parse(req_text)? } catch { e => {
-        return fail2(format, request_path.clone(), "", "", "invalid TOML in $request_path at line ${std.text.show(e.line)}: ${e.msg}", "")?
+        return fail2(format, request_path.clone(), "", "", "invalid TOML in $request_path at line ${std.text.show(e.line)}", "")?
     } }
-    // Strict v1 schema: malformed declarations are config errors (exit 2)
-    // before anything is sent — never a silently dropped check/auth.
-    let bad_top = unknown_key(doc, ["version", "name", "method", "url", "body", "headers", "auth", "expect"])
-    if bad_top.len() > 0 {
-        return fail2(format, request_path.clone(), "", "", "unknown request field: $bad_top", "")?
-    }
     // auth: if declared, it must be complete — never send unauthenticated.
     let secret = ""
     let has_auth = false
@@ -635,8 +703,8 @@ fn run_cli(args: Vec<str>) -> u8
             return fail2(format, request_path.clone(), "", "", "auth must be a table, got ${toml_kind_name(auth)}", "")?
         }
         let bad_auth = unknown_key(auth, ["type", "secret"])
-        if bad_auth.len() > 0 {
-            return fail2(format, request_path.clone(), "", "", "unknown auth field: $bad_auth", "")?
+        if bad_auth is .Some(bad_name) {
+            return fail2(format, request_path.clone(), "", "", "unknown auth field (name redacted)", "")?
         }
         let auth_type = ""
         if auth.get("type") is .Some(atv) {
@@ -649,7 +717,7 @@ fn run_cli(args: Vec<str>) -> u8
             return fail2(format, request_path.clone(), "", "", "auth.type is required", "")?
         }
         if auth_type != "bearer" {
-            return fail2(format, request_path.clone(), "", "", "unsupported auth type: $auth_type", "")?
+            return fail2(format, request_path.clone(), "", "", "unsupported auth type (only bearer)", "")?
         }
         let secret_name = ""
         if auth.get("secret") is .Some(snv) {
@@ -671,6 +739,13 @@ fn run_cli(args: Vec<str>) -> u8
             return fail2(format, request_path.clone(), "", "", "missing secret environment variable: $secret_name (empty)", "")?
         }
         has_auth = true
+    }
+    // Strict v1 schema, checked after the secret is resolved so every
+    // diagnostic below is scrubbed: an unknown field named equal to
+    // the credential must never be echoed verbatim.
+    let bad_top = unknown_key(doc, ["version", "name", "method", "url", "body", "headers", "auth", "expect"])
+    if bad_top is .Some(bad_name) {
+        return fail2(format, request_path.clone(), "", "", "unknown request field: $bad_name", secret)?
     }
 
     if doc.get("version") is .Some(vv) {
@@ -737,8 +812,8 @@ fn run_cli(args: Vec<str>) -> u8
             return fail2(format, name, method_name, "", "invalid TOML in $env_path at line ${std.text.show(e.line)}: ${e.msg}", secret)?
         } }
         let bad_env = unknown_key(env_doc, ["name", "variables"])
-        if bad_env.len() > 0 {
-            return fail2(format, name, method_name, "", "unknown environment field: $bad_env", secret)?
+        if bad_env is .Some(bad_name) {
+            return fail2(format, name, method_name, "", "unknown environment field: $bad_name", secret)?
         }
         if env_doc.get("name") is .Some(env_nv) {
             if env_nv is .Str { v: _ } {
@@ -767,8 +842,8 @@ fn run_cli(args: Vec<str>) -> u8
             return fail2(format, name, method_name, "", "expect must be a table, got ${toml_kind_name(exp)}", secret)?
         }
         let bad_exp = unknown_key(exp, ["status", "json", "baseline"])
-        if bad_exp.len() > 0 {
-            return fail2(format, name, method_name, "", "unknown expect field: $bad_exp", secret)?
+        if bad_exp is .Some(bad_name) {
+            return fail2(format, name, method_name, "", "unknown expect field: $bad_name", secret)?
         }
         if exp.get("status") is .Some(sv) {
             if sv is .Int { v: sn } {
@@ -788,8 +863,8 @@ fn run_cli(args: Vec<str>) -> u8
                         return fail2(format, name, method_name, "", "expect.json[${std.text.show(check_i)}] must be a table, got ${toml_kind_name(c)}", secret)?
                     }
                     let bad_check = unknown_key(c, ["pointer", "type"])
-                    if bad_check.len() > 0 {
-                        return fail2(format, name, method_name, "", "unknown expect.json field: $bad_check", secret)?
+                    if bad_check is .Some(bad_name) {
+                        return fail2(format, name, method_name, "", "unknown expect.json field: $bad_name", secret)?
                     }
                     let pointer = ""
                     if c.get("pointer") is .Some(pv) {
@@ -853,6 +928,9 @@ fn run_cli(args: Vec<str>) -> u8
     if doc.get("headers") is .Some(headers) {
         if headers is .Table { entries: entries } {
             for e in entries {
+                if e.key.len() == 0 {
+                    return fail2(format, name, method_name, "", "header name must not be empty", secret)?
+                }
                 if value_to_str(e.value) is .Some(raw_v) {
                     header_names.push(e.key.clone())
                     header_values.push(raw_v)
@@ -912,7 +990,7 @@ fn run_cli(args: Vec<str>) -> u8
             return fail2(format, name, method_name, url.clone(), "response body is not valid UTF-8", secret)?
         } }
     }
-    let v = evaluate(exp_status, pointers, types, baseline, baseline_declared, resp.status.to_u64(), body)
+    let v = evaluate(exp_status, pointers, types, baseline, baseline_declared, resp.status.to_u64(), body, resp.body.len())
     let text = if format == "json" {
         report_json(name, method_name, url.clone(), resp.status.to_u64(), v, secret)
     } else {
@@ -935,7 +1013,7 @@ pub fn main() -> u8 {
 // ---------- golden evaluator fixtures (>= 20) ----------
 
 fn code_of(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str, status: u64, body: str) -> u8 {
-    evaluate(exp_status, pointers, types, baseline, baseline.len() > 0, status, body).code
+    evaluate(exp_status, pointers, types, baseline, baseline.len() > 0, status, body, body.len()).code
 }
 
 test "golden: status+number pass" {
@@ -1062,8 +1140,8 @@ test "regression: invalid check type is config error" {
     assert code_of(200, ["/memberCount"], ["integer"], "", 200, "{\"memberCount\":18}") == 2
 }
 test "regression: empty declared baseline is config error" {
-    assert evaluate(200, [], [], "", true, 200, "{\"id\":42}").code == 2
-    assert evaluate(200, [], [], "   ", true, 200, "{\"id\":42}").code == 2
+    assert evaluate(200, [], [], "", true, 200, "{\"id\":42}", 9).code == 2
+    assert evaluate(200, [], [], "   ", true, 200, "{\"id\":42}", 9).code == 2
 }
 test "regression: baseline unicode-escaped key matches decoded" {
     assert code_of(200, [], [], "{\"member\\u0043ount\":18}", 200, "{\"memberCount\":18}") == 0
@@ -1142,4 +1220,54 @@ test "prop: self-referential expansion always bounded" (seed: u64, mut t: std.Ta
     let r = expand("{{a}}", ["a"], ["{{a}}$suffix"])
     assert !r.ok
     assert str_contains(r.error, "cycle")
+}
+
+// ---------- Sol R2 regressions ----------
+
+test "r2: unicode json pointer does not trap" {
+    assert code_of(200, ["/é/🙂"], ["number"], "", 200, "{\"é\":{\"🙂\":7}}") == 0
+    assert code_of(200, ["/é"], ["object"], "", 200, "{\"é\":{\"🙂\":7}}") == 0
+    assert code_of(200, ["/é/missing"], ["number"], "", 200, "{\"é\":{\"🙂\":7}}") == 1
+    assert valid_pointer_syntax("/é/🙂")
+    assert !valid_pointer_syntax("/é~2")
+}
+test "r2: duplicate decoded json keys are error" {
+    assert code_of(200, ["/memberCount"], ["number"], "", 200, "{\"memberCount\":18,\"member\\u0043ount\":\"18\"}") == 2
+    assert code_of(200, [], [], "{\"memberCount\":18,\"member\\u0043ount\":19}", 200, "{\"memberCount\":18}") == 2
+    assert code_of(200, ["/a/x"], ["number"], "", 200, "{\"a\":{\"x\":1,\"\\u0078\":\"s\"}}") == 2
+    // same key in different objects is fine
+    assert code_of(200, ["/a/x"], ["number"], "", 200, "{\"a\":{\"x\":1},\"b\":{\"x\":\"s\"}}") == 0
+}
+test "r2: expansion cap on final literal append" {
+    let big = ""
+    let i: u64 = 0
+    while i < 1048577 {
+        big.push("x")
+        i += 1
+    }
+    let r = expand("{{a}}$big", ["a"], ["y"])
+    assert !r.ok
+    let literal_only = expand(big.clone(), [], [])
+    assert !literal_only.ok
+}
+test "prop r2: unicode pointer generated value" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(100000)
+    assert code_of(200, ["/é/🙂"], ["number"], "", 200, "{\"é\":{\"🙂\":${std.text.show(n)}}}") == 0
+}
+test "prop r2: duplicate decoded keys always error" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(100000)
+    assert code_of(200, ["/memberCount"], ["number"], "", 200, "{\"memberCount\":${std.text.show(n)},\"member\\u0043ount\":\"x\"}") == 2
+}
+test "r2: status-only over processing limit is error" {
+    assert evaluate(200, [], [], "", false, 200, "", LIMIT + 1).code == 2
+    assert evaluate(200, [], [], "", false, 200, "", LIMIT).code == 0
+    assert evaluate(500, [], [], "", false, 500, "", LIMIT + 1).code == 2
+}
+test "r2: empty toml key is unknown key" {
+    let doc = try { toml.parse("[expect]\n\"\" = \"unexpected\"\nstauts = 200\n")? } catch { _ => return }
+    let exp = doc.get("expect") ?? return
+    assert unknown_key(exp, ["status", "json", "baseline"]) is .Some(_)
+    let ok_doc = try { toml.parse("[expect]\nstatus = 200\n")? } catch { _ => return }
+    let ok_exp = ok_doc.get("expect") ?? return
+    assert unknown_key(ok_exp, ["status", "json", "baseline"]) is .None
 }

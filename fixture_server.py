@@ -12,6 +12,8 @@ Endpoints (all GET):
   /v1/clubs/auth          200 only with Authorization: Bearer <KIRIM_FIXTURE_TOKEN>
   /v1/clubs/binary        200 non-UTF-8 body
   /v1/clubs/deep          200 JSON nested 70 arrays deep
+  /v1/clubs/dup-keys      200 duplicate decoded keys memberCount/member\\u0043ount
+  /v1/clubs/unicode       200 unicode keys for pointer checks
   anything else           404 {"error":"not found"}
 """
 import os
@@ -47,6 +49,10 @@ class Handler(BaseHTTPRequestHandler):
             pad = "x" * (2 * 1024 * 1024 + 1024)
             body = ('{"id":42,"memberCount":18,"pad":"%s"}' % pad).encode()
             self._send(200, body)
+        elif p == "/v1/clubs/dup-keys":
+            self._send(200, b'{"id":42,"memberCount":18,"member\u0043ount":"18"}')
+        elif p == "/v1/clubs/unicode":
+            self._send(200, '{"é":{"🙂":7},"memberCount":18}'.encode())
         elif p == "/v1/clubs/list":
             self._send(200, b'{"clubs":[{"name":"Garuda","memberCount":18}]}')
         elif p == "/v1/clubs/binary":
