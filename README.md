@@ -71,10 +71,21 @@ baseUrl = "http://127.0.0.1:18231"
 ```
 
 - `{{variable}}` substitution in URL, headers (`[headers]` table) and
-  `body`; a missing required variable is exit 2 and names the variable.
+  `body` (values may nest); a missing/cyclic reference is exit 2 and
+  names the variable — expansion is cycle- and budget-bounded.
 - Auth is a secret *reference*, never a value in the file:
   `[auth] type = "bearer"`, `secret = "KIRIM_API_TOKEN"` reads that
-  environment variable; the value is scrubbed from all output.
+  environment variable; the value is redacted from every report field
+  before encoding. Declared auth is never silently dropped: malformed
+  auth is exit 2 and nothing is sent unauthenticated.
+- Strict v1 schema: unknown fields, wrong-typed `status`/`pointer`/
+  `type`/`baseline`/auth, invalid JSON Pointers (bad `~` escape,
+  non-canonical array index like `00`/`+0`), and empty/invalid
+  baselines are config errors (exit 2) rejected before sending.
+  Contract keys are compared fully decoded (unicode escapes and
+  literal backslashes included); comparison depth over 64 is
+  incomplete (exit 2), not drift. A status-only check does not decode
+  the body, so a non-UTF-8 body cannot fail it.
 - Contract comparison (`baseline`): baseline JSON structure is the
   contract. Required fields must exist with the same JSON type; value
   changes and added fields pass; missing fields, type changes and
@@ -87,12 +98,15 @@ baseUrl = "http://127.0.0.1:18231"
 
 ## Acceptance (slice 0, measured 2026-12-27)
 
-`blood test`: 26/26 golden evaluator fixtures pass (status/type checks,
-nested + array pointers, contract identical/reordered/value-change/
-added/missing/type-change/null/nested/array/empty, invalid JSON and
-baseline, substitution, secret scrub).
+`blood test`: 39/39 golden + regression fixtures pass (status/type
+checks, nested + array pointers, contract identical/reordered/
+value-change/added/missing/type-change/null/nested/array/empty,
+invalid JSON and baseline, expansion, secret scrub, plus Sol R1
+regressions: invalid pointers/types, empty baseline, decoded contract
+keys, depth-incomplete, variable cycles, pre-encoding redaction).
 
-`python3 smoke.py` against the loopback fixture server: **16/16 pass**
+`python3 smoke.py` against the loopback fixture server: **36/36 pass**
+(16 slice-0 acceptance + 20 Sol R1 regression cases)
 
 | Case | Exit |
 |---|---|
@@ -110,6 +124,13 @@ baseline, substitution, secret scrub).
 | baseline contract type drift | 1 |
 | transport failure | 2 |
 | JSON report identical ×10 | 0 |
+| quote/short bearer redacted, JSON intact | 0/1 |
+| malformed status/pointer/type/baseline/auth config | 2 |
+| baseline unicode-escaped key match / backslash key | 0 / 1 |
+| invalid pointer `00`/`+0`/`~2`/no-slash | 2 |
+| variable self-reference / nested missing | 2 (named) |
+| status-only non-UTF-8 body | 0 |
+| contract depth > 64 incomplete | 2 |
 
 Measurements (Linux x86_64, Blood 0.0.24, `--release --opt 3`, shared
 machine — directional): binary **2,170,352 bytes**; startup

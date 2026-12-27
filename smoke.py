@@ -18,7 +18,11 @@ def run(args, env_extra=None):
     env.pop("KIRIM_API_TOKEN", None)
     if env_extra:
         env.update(env_extra)
-    p = subprocess.run([BIN] + args, capture_output=True, text=True, cwd=ROOT, env=env)
+    try:
+        p = subprocess.run([BIN] + args, capture_output=True, text=True, cwd=ROOT, env=env,
+                           timeout=10)
+    except subprocess.TimeoutExpired:
+        return -99, "", "TIMEOUT"
     return p.returncode, p.stdout, p.stderr
 
 
@@ -108,6 +112,150 @@ def main():
                 f.write('version = 1\nname = "dead"\nmethod = "GET"\n'
                         'url = "http://127.0.0.1:18239/v1/clubs/42"\n\n[expect]\nstatus = 200\n')
             case("transport fail error", ["run", dead], 2, want_in_stdout="transport error")
+
+            # --- Sol R1 regressions (56/100 HOLD) ---
+            def raw_req(name, text):
+                path = os.path.join(tmp, "requests", name + ".toml")
+                with open(path, "w") as f:
+                    f.write(text)
+                return path
+
+            def req(name, url_path, expect):
+                return raw_req(name, 'version = 1\nname = "%s"\nmethod = "GET"\n'
+                                     'url = "{{baseUrl}}%s"\n\n%s' % (name, url_path, expect))
+
+            # P1 redaction before encoding: quote bearer must not leak into
+            # parsed JSON; bearer "0" must not corrupt the report.
+            quote_secret = 'tok"en-with-quote'
+            code, out, err = run(["run", "requests/get-club-auth.toml", "--env", "demo",
+                                  "--format", "json"],
+                                 {"KIRIM_API_TOKEN": quote_secret})
+            try:
+                parsed_q = json.loads(out)
+                q_ok = quote_secret not in json.dumps(parsed_q) and quote_secret not in out
+            except Exception:
+                q_ok = False
+            results.append(("quote bearer redacted in json", 1, code, q_ok and code == 1))
+            print(f"{'PASS' if q_ok and code == 1 else 'FAIL'}  quote bearer redacted in json: exit {code}")
+
+            # secret value also embedded in a report field (request name):
+            # post-serialization scrub misses the escaped quote form.
+            named = raw_req("quotename", 'version = 1\nname = "tok\\"en-with-quote"\n'
+                                         'method = "GET"\nurl = "{{baseUrl}}/v1/clubs/auth"\n\n'
+                                         '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n'
+                                         '[expect]\nstatus = 401\n')
+            code, out, err = run(["run", named, "--env", "demo", "--format", "json"],
+                                 {"KIRIM_API_TOKEN": quote_secret})
+            try:
+                parsed_n = json.loads(out)
+                n_ok = quote_secret not in json.dumps(parsed_n) and quote_secret not in out
+            except Exception:
+                n_ok = False
+            results.append(("quote bearer in name field redacted", 0, code, n_ok and code == 0))
+            print(f"{'PASS' if n_ok and code == 0 else 'FAIL'}  quote bearer in name field redacted: exit {code}")
+
+            auth401 = raw_req("auth401", 'version = 1\nname = "auth401"\nmethod = "GET"\n'
+                                         'url = "{{baseUrl}}/v1/clubs/auth"\n\n[auth]\n'
+                                         'type = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n'
+                                         '[expect]\nstatus = 401\n')
+            code, out, err = run(["run", auth401, "--env", "demo", "--format", "json"],
+                                 {"KIRIM_API_TOKEN": "0"})
+            try:
+                parsed_z = json.loads(out)
+                z_ok = parsed_z.get("status") == 401 and parsed_z.get("exit_code") == 0
+            except Exception:
+                z_ok = False
+            results.append(("bearer 0 json intact", 0, code, z_ok and code == 0))
+            print(f"{'PASS' if z_ok and code == 0 else 'FAIL'}  bearer 0 json intact: exit {code}")
+
+            # P2 invalid config must exit 2, never silently drop checks/auth
+            case("status string config error",
+                 ["run", req("statusstr", "/v1/clubs/500", '[expect]\nstatus = "200"\n'),
+                  "--env", "demo"], 2, want_in_stdout="expect.status")
+            case("json check missing pointer config error",
+                 ["run", req("noptr", "/v1/clubs/42",
+                             '[expect]\nstatus = 200\n\n[[expect.json]]\ntype = "number"\n'),
+                  "--env", "demo"], 2, want_in_stdout="pointer")
+            case("json check missing type config error",
+                 ["run", req("notype", "/v1/clubs/42",
+                             '[expect]\nstatus = 200\n\n[[expect.json]]\npointer = "/memberCount"\n'),
+                  "--env", "demo"], 2, want_in_stdout="type")
+            with open(os.path.join(tmp, "contracts", "empty.json"), "w") as f:
+                f.write("")
+            case("zero-byte baseline config error",
+                 ["run", req("emptybase", "/v1/clubs/42",
+                             '[expect]\nstatus = 200\nbaseline = "contracts/empty.json"\n'),
+                  "--env", "demo"], 2, want_in_stdout="baseline")
+            case("auth type non-string config error",
+                 ["run", raw_req("authnum", 'version = 1\nname = "authnum"\nmethod = "GET"\n'
+                                            'url = "{{baseUrl}}/v1/clubs/auth"\n\n[auth]\n'
+                                            'type = 123\nsecret = "KIRIM_API_TOKEN"\n\n'
+                                            '[expect]\nstatus = 200\n'),
+                  "--env", "demo"], 2, want_in_stdout="auth.type",
+                 env_extra={"KIRIM_API_TOKEN": SECRET})
+            case("auth missing secret name config error",
+                 ["run", raw_req("authnosecret", 'version = 1\nname = "authnosecret"\nmethod = "GET"\n'
+                                                 'url = "{{baseUrl}}/v1/clubs/auth"\n\n[auth]\n'
+                                                 'type = "bearer"\n\n[expect]\nstatus = 200\n'),
+                  "--env", "demo"], 2, want_in_stdout="auth.secret")
+
+            # P2 baseline decoded keys
+            with open(os.path.join(tmp, "contracts", "unicode.json"), "w") as f:
+                f.write('{"member\\u0043ount": 18}')
+            case("baseline unicode-escaped key matches",
+                 ["run", req("unicodekey", "/v1/clubs/42",
+                             '[expect]\nstatus = 200\nbaseline = "contracts/unicode.json"\n'),
+                  "--env", "demo"], 0)
+            with open(os.path.join(tmp, "contracts", "backslash.json"), "w") as f:
+                f.write('{"a\\\\b": 18}')
+            case("baseline literal backslash key missing fails",
+                 ["run", req("backslashkey", "/v1/clubs/42",
+                             '[expect]\nstatus = 200\nbaseline = "contracts/backslash.json"\n'),
+                  "--env", "demo"], 1)
+
+            # P2 invalid JSON Pointers rejected
+            for label, pointer in [("leading-zero index", "/clubs/00/name"),
+                                   ("plus index", "/clubs/+0/name"),
+                                   ("bad tilde escape", "/foo~2"),
+                                   ("no leading slash", "memberCount")]:
+                case(f"invalid pointer {label} config error",
+                     ["run", req("ptr" + label.split()[0], "/v1/clubs/list",
+                                 '[expect]\nstatus = 200\n\n[[expect.json]]\n'
+                                 f'pointer = "{pointer}"\ntype = "number"\n'),
+                      "--env", "demo"], 2, want_in_stdout="pointer")
+
+            # P2 variable expansion: cycle bounded + nested missing named
+            with open(os.path.join(tmp, "environments", "self.toml"), "w") as f:
+                f.write('name = "Self"\n\n[variables]\nbaseUrl = "{{baseUrl}}"\n')
+            shutil_req = os.path.join(tmp, "requests", "selfref.toml")
+            with open(shutil_req, "w") as f:
+                f.write('version = 1\nname = "selfref"\nmethod = "GET"\n'
+                        'url = "{{baseUrl}}/v1/clubs/42"\n\n[expect]\nstatus = 200\n')
+            case("self-reference variable error not hang",
+                 ["run", shutil_req, "--env", "self"], 2, want_in_stdout="baseUrl")
+            with open(os.path.join(tmp, "environments", "nested.toml"), "w") as f:
+                f.write('name = "Nested"\n\n[variables]\nbaseUrl = "{{missingHost}}/x"\n')
+            case("nested missing variable named",
+                 ["run", shutil_req, "--env", "nested"], 2,
+                 want_in_stdout="missingHost")
+
+            # P2 status-only ignores non-UTF-8 body; json check still errors
+            case("status-only non-utf8 body pass",
+                 ["run", req("binary", "/v1/clubs/binary", '[expect]\nstatus = 200\n'),
+                  "--env", "demo"], 0)
+            case("json check non-utf8 body error",
+                 ["run", req("binaryjson", "/v1/clubs/binary",
+                             '[expect]\nstatus = 200\n\n[[expect.json]]\n'
+                             'pointer = "/memberCount"\ntype = "number"\n'),
+                  "--env", "demo"], 2)
+
+            # P3 depth limit is incomplete exit 2, not drift exit 1
+            with open(os.path.join(tmp, "contracts", "deep.json"), "w") as f:
+                f.write("[" * 70 + "1" + "]" * 70)
+            case("contract depth limit incomplete error",
+                 ["run", req("deep", "/v1/clubs/deep",
+                             '[expect]\nstatus = 200\nbaseline = "contracts/deep.json"\n'),
+                  "--env", "demo"], 2, want_in_stdout="depth")
 
             # deterministic JSON report: 10 identical repeats
             outs = set()

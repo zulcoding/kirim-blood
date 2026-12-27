@@ -10,6 +10,8 @@ Endpoints (all GET):
   /v1/clubs/bad-json      200 malformed JSON body
   /v1/clubs/big           200 JSON body > 2 MiB (over processing limit)
   /v1/clubs/auth          200 only with Authorization: Bearer <KIRIM_FIXTURE_TOKEN>
+  /v1/clubs/binary        200 non-UTF-8 body
+  /v1/clubs/deep          200 JSON nested 70 arrays deep
   anything else           404 {"error":"not found"}
 """
 import os
@@ -45,6 +47,12 @@ class Handler(BaseHTTPRequestHandler):
             pad = "x" * (2 * 1024 * 1024 + 1024)
             body = ('{"id":42,"memberCount":18,"pad":"%s"}' % pad).encode()
             self._send(200, body)
+        elif p == "/v1/clubs/list":
+            self._send(200, b'{"clubs":[{"name":"Garuda","memberCount":18}]}')
+        elif p == "/v1/clubs/binary":
+            self._send(200, b"\xff\xfe\x00binary", ctype="application/octet-stream")
+        elif p == "/v1/clubs/deep":
+            self._send(200, ("[" * 70 + "1" + "]" * 70).encode())
         elif p == "/v1/clubs/auth":
             if self.headers.get("Authorization") == "Bearer " + TOKEN:
                 self._send(200, b'{"id":42,"name":"Garuda","memberCount":18}')
