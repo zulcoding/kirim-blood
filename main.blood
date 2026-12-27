@@ -530,7 +530,7 @@ fn replace_all(text: str, needle: str) -> str {
     let out = ""
     let i: u64 = 0
     while i < text.len() {
-        if i + needle.len() <= text.len() && text[i..i + needle.len()] == needle {
+        if i + needle.len() <= text.len() && text.is_char_boundary(i + needle.len()) && text[i..i + needle.len()] == needle {
             out.push("***")
             i += needle.len()
         } else {
