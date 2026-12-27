@@ -99,7 +99,16 @@ baseUrl = "http://127.0.0.1:18231"
   fields and report strings are length-capped, contract comparison
   has a 4M node-visit budget, and config caps apply (≤1000
   `expect.json` checks, ≤256 headers, ≤1000 environment variables,
-  pointer ≤4096 bytes).
+  pointer ≤4096 bytes). Redaction always runs before truncation, so
+  a secret straddling a diagnostic/error cutoff cannot leak its
+  prefix (Sol R6). Expanded headers have a cumulative 128 KiB budget
+  (names + values after `{{variable}}` expansion; excess is exit 2
+  pre-send), expanded URL ≤64 KiB, bearer secret ≤8 KiB, expanded
+  body ≤1 MiB. Report semantics: `truncated` means stored `checks[]`
+  omits diagnostics (cap 100) and totals may still be exact;
+  `budget_exhausted: true` with `totals_exact: false` means the
+  visit budget stopped counting and `passed`/`failed`/`checks_total`
+  are lower bounds, not exact totals.
 - Contract comparison (`baseline`): baseline JSON structure is the
   contract. Required fields must exist with the same JSON type; value
   changes and added fields pass; missing fields, type changes and
@@ -112,7 +121,7 @@ baseUrl = "http://127.0.0.1:18231"
 
 ## Acceptance (slice 0, measured 2026-12-27)
 
-`blood test`: 60/60 golden + regression fixtures pass (status/type
+`blood test`: 64/64 golden + regression fixtures pass (status/type
 checks, nested + array pointers, contract identical/reordered/
 value-change/added/missing/type-change/null/nested/array/empty,
 invalid JSON and baseline, expansion, secret scrub, plus Sol R1
@@ -126,11 +135,15 @@ empty-key-alone, plus Sol R4 regressions: baseline depth/size
 preflight matching comparator limits, indexed wide-baseline
 comparison, plus Sol R5 regressions: bounded drift diagnostics with
 exact totals, capped pointer checks, length-capped diagnostic
-fields, bounded file reads, drift-total property test).
+fields, bounded file reads, drift-total property test, plus Sol R6
+regressions: secret straddling 512B/1024B cutoffs redacted
+(property-tested at generated offsets), cumulative expanded-header
+limit, typed transport-error classification, budget-exhausted
+lower-bound totals).
 
-`python3 smoke.py` against the loopback fixture server: **61/61 pass**
+`python3 smoke.py` against the loopback fixture server: **71/71 pass**
 (16 slice-0 acceptance + 20 Sol R1 + 6 Sol R2 + 8 Sol R3 + 5 Sol R4 + 6 Sol R5
-regression cases; 100k-key duplicate scan 0.08s, was ~21s quadratic;
++ 10 Sol R6 regression cases; 100k-key duplicate scan 0.08s, was ~21s quadratic;
 duplicate/deep/oversize baselines rejected pre-transport with zero
 requests sent; wide identical baseline compare 20k keys median
 0.034s / 50k keys 0.067s end-to-end, was 7.0s / >25s quadratic)
@@ -161,6 +174,10 @@ requests sent; wide identical baseline compare 20k keys median
 | baseline depth > 64 or size > 2 MiB | 2 (pre-send, zero requests) |
 | drift 128 fields × 10k empty objects | 1 (1,280,000 failed, 100 stored, truncated) |
 | 300 MiB baseline / oversize request or env file | 2 (bounded read, pre-send) |
+| secret straddling 512B/1024B report cutoffs | redacted, no prefix leak |
+| 128 headers × 1 MiB env value (256 MiB cap) | 2 (cumulative limit, pre-send) |
+| URL containing `bytes over`, transport fails | 2 (transport error, not size) |
+| drift 128 fields × 32k empty objects | 1 (budget exhausted, totals lower bounds) |
 
 Measurements (Linux x86_64, Blood 0.0.24, `--release --opt 3`, shared
 machine — directional): binary **2,170,352 bytes**; startup

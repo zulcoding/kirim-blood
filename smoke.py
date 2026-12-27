@@ -486,6 +486,121 @@ def main():
             results.append(("oversize request/env zero requests sent", 0, after - before, ok))
             print(f"{'PASS' if ok else 'FAIL'}  oversize request/env zero requests sent: hits {before}->{after}")
 
+            # --- Sol R6 regressions (78/100 HOLD) ---
+            # P1 truncation before redaction: bearer straddling the
+            # 512B diagnostic cutoff must not leak all-but-last-char.
+            strad = "straddle-secret-0123456789abcdef"
+            strad_key = "k" * 471 + strad + "tailtail"
+            with open(os.path.join(tmp, "contracts", "strad.json"), "w") as f:
+                json.dump({strad_key: 1}, f)
+            for fmt in ("json", "text"):
+                code, out, err = run(
+                    ["run", raw_req("strad" + fmt,
+                                    'version = 1\nname = "strad"\nmethod = "GET"\n'
+                                    'url = "{{baseUrl}}/v1/clubs/42"\n\n'
+                                    '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n'
+                                    '[expect]\nstatus = 200\nbaseline = "contracts/strad.json"\n'),
+                     "--env", "demo", "--format", fmt],
+                    {"KIRIM_API_TOKEN": strad})
+                ok = code == 1 and strad not in out + err and strad[:-1] not in out + err
+                if fmt == "json":
+                    try:
+                        ok = ok and secret_absent(json.loads(out), strad, out, err)
+                    except Exception:
+                        ok = False
+                results.append((f"secret straddling 512B diag cutoff redacted {fmt}", 1, code, ok))
+                print(f"{'PASS' if ok else 'FAIL'}  secret straddling 512B diag cutoff redacted {fmt}: exit {code}")
+
+            # P1 same across the 1024B error cutoff (unknown field name)
+            strad_field = "f" * 970 + strad + "tailtail"
+            for fmt in ("json", "text"):
+                code, out, err = run(
+                    ["run", raw_req("straderr" + fmt,
+                                    'version = 1\nname = "straderr"\nmethod = "GET"\n'
+                                    'url = "{{baseUrl}}/v1/clubs/42"\n'
+                                    f'"{strad_field}" = 1\n\n'
+                                    '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n'
+                                    '[expect]\nstatus = 200\n'),
+                     "--env", "demo", "--format", fmt],
+                    {"KIRIM_API_TOKEN": strad})
+                ok = code == 2 and strad not in out + err and strad[:-1] not in out + err
+                if fmt == "json":
+                    try:
+                        ok = ok and secret_absent(json.loads(out), strad, out, err)
+                    except Exception:
+                        ok = False
+                results.append((f"secret straddling 1024B error cutoff redacted {fmt}", 2, code, ok))
+                print(f"{'PASS' if ok else 'FAIL'}  secret straddling 1024B error cutoff redacted {fmt}: exit {code}")
+
+            # P2 expanded headers cumulative OOM: 128 headers x 1MiB
+            # env value under 256MiB RLIMIT_AS must exit 2 pre-send.
+            with open(os.path.join(tmp, "environments", "bigval.toml"), "w") as f:
+                f.write('name = "bigval"\n\n[variables]\nbaseUrl = "http://127.0.0.1:18231"\n')
+                f.write('big = "' + "x" * (1024 * 1024) + '"\n')
+                f.write('mid = "' + "y" * 100000 + '"\n')
+            hdr_text = ('version = 1\nname = "bighdr"\nmethod = "GET"\n'
+                        'url = "{{baseUrl}}/v1/clubs/42"\n\n[headers]\n'
+                        + "".join(f'h{i} = "{{{{big}}}}"\n' for i in range(128))
+                        + '\n[expect]\nstatus = 200\n')
+            before = hits()
+            import resource
+            def limit_as():
+                resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+            env = dict(os.environ)
+            env.pop("KIRIM_API_TOKEN", None)
+            try:
+                p = subprocess.run([BIN, "run", raw_req("bighdr", hdr_text),
+                                    "--env", "bigval", "--format", "json"],
+                                   capture_output=True, text=True, cwd=ROOT, env=env,
+                                   timeout=15, preexec_fn=limit_as)
+                code, out, err = p.returncode, p.stdout, p.stderr
+            except subprocess.TimeoutExpired:
+                code, out, err = -99, "", "TIMEOUT"
+            after = hits()
+            ok = code == 2 and "expanded headers" in out and after == before
+            results.append(("expanded headers cumulative limit pre-send", 2, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  expanded headers cumulative limit pre-send: exit {code} hits {before}->{after}")
+
+            # P3 transport classification spoofed by URL text
+            code, out, err = run(["run", raw_req(
+                "spoof", 'version = 1\nname = "spoof"\nmethod = "GET"\n'
+                         'url = "http://127.0.0.1:18239/bytes over"\n\n[expect]\nstatus = 200\n')])
+            ok = code == 2 and "transport error" in out and "exceeds processing limit" not in out
+            results.append(("url containing 'bytes over' not size error", 2, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  url containing 'bytes over' not size error: exit {code}")
+
+            # P3 visit-budget exhaustion: totals are lower bounds,
+            # flagged separately from diagnostics truncation.
+            code, out, err = run(["run", req("drift32k", "/v1/clubs/many-empty-32k",
+                                             '[expect]\nstatus = 200\nbaseline = "contracts/base128.json"\n'),
+                                  "--env", "demo", "--format", "json"])
+            try:
+                parsed = json.loads(out)
+                ok = (code == 1 and parsed["budget_exhausted"] is True
+                      and parsed["totals_exact"] is False
+                      and parsed["truncated"] is True
+                      and 0 < parsed["failed"] < 128 * 32000
+                      and "budget" in parsed["error"])
+            except Exception:
+                ok = False
+            results.append(("budget exhausted totals lower-bound flagged", 1, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  budget exhausted totals lower-bound flagged: exit {code}")
+
+            # Audit: expanded URL and oversize secret bounded pre-send
+            before = hits()
+            case("expanded url over limit pre-send error",
+                 ["run", raw_req("bigurl", 'version = 1\nname = "bigurl"\nmethod = "GET"\n'
+                                            'url = "{{baseUrl}}/{{mid}}"\n\n[expect]\nstatus = 200\n'),
+                  "--env", "bigval"], 2, want_in_stdout="expanded url exceeds limit")
+            case("oversize secret env pre-send error",
+                 ["run", "requests/get-club-auth.toml", "--env", "demo"], 2,
+                 env_extra={"KIRIM_API_TOKEN": "y" * 9000},
+                 want_in_stdout="secret environment variable exceeds limit")
+            after = hits()
+            ok = after == before
+            results.append(("expanded url/secret zero requests sent", 0, after - before, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  expanded url/secret zero requests sent: hits {before}->{after}")
+
             # deterministic JSON report: 10 identical repeats
             outs = set()
             codes = set()

@@ -64,6 +64,9 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/v1/clubs/many-empty":
             body = ('{"clubs":[' + ",".join("{}" for _ in range(10000)) + "]}").encode()
             self._send(200, body)
+        elif p == "/v1/clubs/many-empty-32k":
+            body = ('{"clubs":[' + ",".join("{}" for _ in range(32000)) + "]}").encode()
+            self._send(200, body)
         elif p == "/v1/clubs/list":
             self._send(200, b'{"clubs":[{"name":"Garuda","memberCount":18}]}')
         elif p == "/v1/clubs/binary":

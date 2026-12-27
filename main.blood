@@ -33,6 +33,17 @@ const MAX_DIAG_FIELD: u64 = 512
 const MAX_POINTER: u64 = 4096
 const MAX_CHECKS: u64 = 1000
 const MAX_HEADERS: u64 = 256
+// Cumulative expanded-header budget (names + values, after variable
+// expansion): each header individually expands to at most 1 MiB, but
+// 128 headers referencing one 1 MiB env value trapped arena OOM at a
+// 256 MiB cap (Sol R6). Excess is exit 2 before sending. Audit of
+// other expanded fields: URL is single and capped below; body is
+// single and expand() caps it at 1 MiB; neither accumulates.
+const MAX_EXPANDED_HEADERS: u64 = 131072
+const MAX_EXPANDED_URL: u64 = 65536
+// Bearer secret from process env is otherwise unbounded; scrubbing
+// and header construction copy it. Real tokens are far below this.
+const MAX_SECRET: u64 = 8192
 const MAX_ENV_VARS: u64 = 1000
 const VERSION: str = "0.1.0"
 
@@ -52,7 +63,12 @@ struct Verdict {
     // compare visit budget stopped counting; truncated then true).
     passed_total: u64,
     failed_total: u64,
+    // Stored diagnostics omitted (results capped). Distinct from
+    // budget_exhausted: truncated can be true with exact totals.
     truncated: bool,
+    // Compare visit budget stopped counting: passed/failed totals
+    // are lower bounds, not exact (Sol R6).
+    budget_exhausted: bool,
 }
 
 struct PointerLookup {
@@ -70,6 +86,7 @@ struct ContractResult {
 // Mutable accumulator threaded through contract comparison so stored
 // diagnostics stay capped while mismatches are counted exactly.
 struct ContractAcc {
+    secret: str,
     results: Vec<CheckResult>,
     mismatches: u64,
     incomplete: bool,
@@ -80,6 +97,7 @@ struct ContractAcc {
 // Mutable accumulator for evaluate(): capped stored results, exact
 // passed/failed totals.
 struct Acc {
+    secret: str,
     results: Vec<CheckResult>,
     passed: u64,
     failed: u64,
@@ -100,8 +118,18 @@ fn fail_result(name: str, expected: str, actual: str) -> CheckResult {
     CheckResult { name: name.clone(), expected: expected.clone(), actual: actual.clone(), pass: false }
 }
 
+fn scrub(text: str, secret: str) -> str {
+    if secret.len() == 0 {
+        return text.clone()
+    }
+    text.replace(secret, "***")
+}
+
 // Byte-capped, UTF-8-boundary-safe truncation for stored diagnostics
-// and report strings; deterministic marker.
+// and report strings; deterministic marker. ALWAYS scrub before
+// truncating: truncating first can cut a secret straddling the
+// cutoff and leak all but its last characters, which the report
+// scrub then cannot match (Sol R6 P1).
 fn truncate_str(s: str, max: u64) -> str {
     if s.len() <= max {
         return s.clone()
@@ -112,11 +140,11 @@ fn truncate_str(s: str, max: u64) -> str {
     out
 }
 
-fn capped_result(r: CheckResult) -> CheckResult {
+fn capped_result(r: CheckResult, secret: str) -> CheckResult {
     CheckResult {
-        name: truncate_str(r.name, MAX_DIAG_FIELD),
-        expected: truncate_str(r.expected, MAX_DIAG_FIELD),
-        actual: truncate_str(r.actual, MAX_DIAG_FIELD),
+        name: truncate_str(scrub(r.name, secret), MAX_DIAG_FIELD),
+        expected: truncate_str(scrub(r.expected, secret), MAX_DIAG_FIELD),
+        actual: truncate_str(scrub(r.actual, secret), MAX_DIAG_FIELD),
         pass: r.pass,
     }
 }
@@ -128,24 +156,25 @@ fn acc_push(mut acc: Acc, r: CheckResult) {
         acc.failed += 1
     }
     if acc.results.len() < MAX_DIAGNOSTICS {
-        acc.results.push(capped_result(r))
+        acc.results.push(capped_result(r, acc.secret))
     }
 }
 
-fn verdict_from_acc(code: u8, acc: Acc, error: str, extra_truncated: bool) -> Verdict {
+fn verdict_from_acc(code: u8, acc: Acc, error: str, budget_exhausted: bool) -> Verdict {
     Verdict {
         code: code,
         results: acc.results.clone(),
-        error: truncate_str(error, 1024),
+        error: truncate_str(scrub(error, acc.secret), 1024),
         passed_total: acc.passed,
         failed_total: acc.failed,
-        truncated: extra_truncated || acc.passed + acc.failed > acc.results.len(),
+        truncated: acc.passed + acc.failed > acc.results.len(),
+        budget_exhausted: budget_exhausted,
     }
 }
 
 // Small fixed-size verdicts (fail2, tests): totals from stored results.
-fn mk_verdict(code: u8, results: Vec<CheckResult>, error: str) -> Verdict {
-    let acc = Acc { results: [], passed: 0, failed: 0 }
+fn mk_verdict(code: u8, results: Vec<CheckResult>, error: str, secret: str) -> Verdict {
+    let acc = Acc { secret: secret.clone(), results: [], passed: 0, failed: 0 }
     for r in results {
         acc_push(mut acc, r)
     }
@@ -155,7 +184,7 @@ fn mk_verdict(code: u8, results: Vec<CheckResult>, error: str) -> Verdict {
 fn contract_mismatch(mut acc: ContractAcc, name: str, expected: str, actual: str) {
     acc.mismatches += 1
     if acc.results.len() < MAX_DIAGNOSTICS {
-        acc.results.push(capped_result(fail_result(name, expected, actual)))
+        acc.results.push(capped_result(fail_result(name, expected, actual), acc.secret))
     }
 }
 
@@ -495,8 +524,8 @@ fn baseline_preflight(baseline: str) -> str {
     ""
 }
 
-fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str, baseline_declared: bool, actual_status: u64, body: str, body_bytes: u64) -> Verdict {
-    let acc = Acc { results: [], passed: 0, failed: 0 }
+fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str, baseline_declared: bool, actual_status: u64, body: str, body_bytes: u64, secret: str) -> Verdict {
+    let acc = Acc { secret: secret.clone(), results: [], passed: 0, failed: 0 }
     if exp_status >= 0 {
         acc_push(mut acc, CheckResult {
             name: "HTTP status",
@@ -566,10 +595,9 @@ fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str,
         }
         i += 1
     }
-    let contract_truncated = false
     if baseline_declared {
         let base = std.json.Cursor.new(std.bytes.of_str(baseline.clone()))
-        let cacc = ContractAcc { results: [], mismatches: 0, incomplete: false, visits: 0, budget_exceeded: false }
+        let cacc = ContractAcc { secret: secret.clone(), results: [], mismatches: 0, incomplete: false, visits: 0, budget_exceeded: false }
         compare_contract(base, root, "", 0, mut cacc)
         if cacc.mismatches == 0 && !cacc.incomplete && !cacc.budget_exceeded {
             acc_push(mut acc, pass_result("contract", "compatible", "compatible"))
@@ -579,22 +607,25 @@ fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str,
             // only past the visit budget) drives failed_total.
             for r in cacc.results {
                 if acc.results.len() < MAX_DIAGNOSTICS {
-                    acc.results.push(capped_result(r))
+                    acc.results.push(capped_result(r, secret.clone()))
                 }
             }
             acc.failed += cacc.mismatches
-            if cacc.mismatches > cacc.results.len() || cacc.budget_exceeded {
-                contract_truncated = true
-            }
         }
         if cacc.incomplete {
-            return verdict_from_acc(2, acc, "contract comparison incomplete: depth exceeds ${std.text.show(CONTRACT_DEPTH)} or undecodable key", contract_truncated)
+            return verdict_from_acc(2, acc, "contract comparison incomplete: depth exceeds ${std.text.show(CONTRACT_DEPTH)} or undecodable key", cacc.budget_exceeded)
         }
         if cacc.budget_exceeded && cacc.mismatches == 0 {
-            return verdict_from_acc(2, acc, "contract comparison incomplete: visit budget ${std.text.show(MAX_COMPARE_VISITS)} exceeded", true)
+            return verdict_from_acc(2, acc, "contract comparison incomplete: visit budget ${std.text.show(MAX_COMPARE_VISITS)} exceeded; totals are lower bounds", true)
+        }
+        if cacc.budget_exceeded {
+            // Drift already proven (exit 1), but counting stopped:
+            // totals are lower bounds, flagged budget_exhausted,
+            // distinct from diagnostics truncation (Sol R6).
+            return verdict_from_acc(1, acc, "contract comparison visit budget ${std.text.show(MAX_COMPARE_VISITS)} exceeded; totals are lower bounds", true)
         }
     }
-    verdict_from_acc(if acc.failed == 0 { 0 } else { 1 }, acc, "", contract_truncated)
+    verdict_from_acc(if acc.failed == 0 { 0 } else { 1 }, acc, "", false)
 }
 
 // ---------- variables / env ----------
@@ -661,6 +692,35 @@ fn expand_inner(text: str, names: Vec<str>, values: Vec<str>, stack: Vec<str>, b
 
 fn expand(text: str, names: Vec<str>, values: Vec<str>) -> ExpandResult {
     expand_inner(text, names, values, [], 1000)
+}
+
+struct ExpandedHeaders {
+    values: Vec<str>,
+    error: str,
+}
+
+// Expand every header value, enforcing the cumulative expanded
+// byte budget (names + values) as we go: the check runs after each
+// single expansion (itself capped at 1 MiB by expand), so arena
+// growth stops at the first header that crosses the budget instead
+// of after all 128 (Sol R6). Caller must not send on error.
+fn expand_headers(header_names: Vec<str>, header_values: Vec<str>, names: Vec<str>, values: Vec<str>) -> ExpandedHeaders {
+    let out: Vec<str> = []
+    let total: u64 = 0
+    let hi: u64 = 0
+    while hi < header_names.len() {
+        let hv = expand(header_values[hi], names, values)
+        if !hv.ok {
+            return ExpandedHeaders { values: [], error: hv.error.clone() }
+        }
+        total += header_names[hi].len() + hv.value.len()
+        if total > MAX_EXPANDED_HEADERS {
+            return ExpandedHeaders { values: [], error: "expanded headers exceed cumulative limit ${std.text.show(MAX_EXPANDED_HEADERS)} bytes" }
+        }
+        out.push(hv.value.clone())
+        hi += 1
+    }
+    ExpandedHeaders { values: out, error: "" }
 }
 
 fn value_to_str(v: toml.Value) -> Option<str> {
@@ -749,13 +809,6 @@ fn collection_root(request_path: str) -> str {
     dir
 }
 
-fn scrub(text: str, secret: str) -> str {
-    if secret.len() == 0 {
-        return text.clone()
-    }
-    text.replace(secret, "***")
-}
-
 // Bounded file read: never load more than limit+1 bytes, whatever
 // the file size. Size cap checked after a full read_text trapped
 // arena OOM on a 300MiB baseline before preflight could exit 2
@@ -839,7 +892,13 @@ struct ReportJson {
     failed: u64,
     // Exact check total; checks[] stores at most MAX_DIAGNOSTICS.
     checks_total: u64,
+    // truncated: stored checks[] omits diagnostics (cap 100).
+    // budget_exhausted: visit budget stopped counting, so
+    // passed/failed/checks_total are lower bounds (totals_exact
+    // false). The two are independent (Sol R6).
     truncated: bool,
+    budget_exhausted: bool,
+    totals_exact: bool,
     error: str,
     checks: Vec<CheckJson>,
 }
@@ -862,6 +921,9 @@ fn report_text(name: str, method: str, url: str, status: u64, v: Verdict, ms: u6
     }
     if v.truncated {
         out.push("… diagnostics truncated: showing ${std.text.show(v.results.len())} of ${std.text.show(v.passed_total + v.failed_total)} checks\n")
+    }
+    if v.budget_exhausted {
+        out.push("… visit budget exhausted: totals are lower bounds, not exact\n")
     }
     if v.error.len() > 0 {
         out.push("ERROR ${scrub(v.error.clone(), secret)}\n")
@@ -891,6 +953,8 @@ fn report_json(name: str, method: str, url: str, status: u64, v: Verdict, secret
         failed: v.failed_total,
         checks_total: v.passed_total + v.failed_total,
         truncated: v.truncated,
+        budget_exhausted: v.budget_exhausted,
+        totals_exact: !v.budget_exhausted,
         error: scrub(v.error.clone(), secret),
         checks: checks,
     }
@@ -927,7 +991,7 @@ fn fail2(format: str, name: str, method: str, url: str, message: str, secret: st
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
 {
-    let v = mk_verdict(2, [], message.clone())
+    let v = mk_verdict(2, [], message.clone(), secret.clone())
     let text = if format == "json" {
         report_json(name, method, url, 0, v, secret)
     } else {
@@ -1032,6 +1096,9 @@ fn run_cli(args: Vec<str>) -> u8
         }
         if secret.len() == 0 {
             return fail2(format, "request", "", "", "missing secret environment variable (empty)", "")?
+        }
+        if secret.len() > MAX_SECRET {
+            return fail2(format, "request", "", "", "secret environment variable exceeds limit ${std.text.show(MAX_SECRET)} bytes", "")?
         }
         has_auth = true
     }
@@ -1261,17 +1328,20 @@ fn run_cli(args: Vec<str>) -> u8
         return fail2(format, name, method_name, raw_url.clone(), url_expanded.error.clone(), secret)?
     }
     let url = url_expanded.value.clone()
+    if url.len() > MAX_EXPANDED_URL {
+        return fail2(format, name, method_name, "", "expanded url exceeds limit ${std.text.show(MAX_EXPANDED_URL)} bytes", secret)?
+    }
+    let expanded_headers = expand_headers(header_names, header_values, names, values)
+    if expanded_headers.error.len() > 0 {
+        return fail2(format, name, method_name, url.clone(), expanded_headers.error.clone(), secret)?
+    }
 
     let req = http.ClientRequest.new(method, url.clone())
     req = req.with_max_response_bytes(LIMIT + 1)
     req = req.with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 10000 })
     let hi: u64 = 0
     while hi < header_names.len() {
-        let hv_expanded = expand(header_values[hi].clone(), names.clone(), values.clone())
-        if !hv_expanded.ok {
-            return fail2(format, name, method_name, url.clone(), hv_expanded.error.clone(), secret)?
-        }
-        req = try { req.with_header(header_names[hi].clone(), hv_expanded.value.clone())? } catch { _ => {
+        req = try { req.with_header(header_names[hi].clone(), expanded_headers.values[hi].clone())? } catch { _ => {
             return fail2(format, name, method_name, url.clone(), "invalid header: ${header_names[hi]}", secret)?
         } }
         hi += 1
@@ -1294,12 +1364,14 @@ fn run_cli(args: Vec<str>) -> u8
         // Response capped at LIMIT+1 bytes at transport: an
         // over-limit body surfaces here, reported as the documented
         // processing-limit error (exit 2), memory bounded.
-        let desc = e.describe()
-        let over_limit = try { let _ = desc.find("bytes over")?; true } catch { _ => false }
+        // Match the typed body-limit error, never rendered text:
+        // a URL containing "bytes over" spoofed the old string
+        // search into a false size error (Sol R6).
+        let over_limit = if e is .Response { kind: .BodyTooLarge { seen: _, max: _ }, .. } { true } else { false }
         if over_limit {
             return fail2(format, name, method_name, url.clone(), "response body exceeds processing limit ${std.text.show(LIMIT)}", secret)?
         }
-        return fail2(format, name, method_name, url.clone(), "transport error: $desc", secret)?
+        return fail2(format, name, method_name, url.clone(), "transport error: ${e.describe()}", secret)?
     } }
     let ms = (std.perf.now_ns() - started) / 1000000
     // Decode the body only when a body check needs it: a status-only
@@ -1311,7 +1383,7 @@ fn run_cli(args: Vec<str>) -> u8
             return fail2(format, name, method_name, url.clone(), "response body is not valid UTF-8", secret)?
         } }
     }
-    let v = evaluate(exp_status, pointers, types, baseline, baseline_declared, resp.status.to_u64(), body, resp.body.len())
+    let v = evaluate(exp_status, pointers, types, baseline, baseline_declared, resp.status.to_u64(), body, resp.body.len(), secret.clone())
     let text = if format == "json" {
         report_json(name, method_name, url.clone(), resp.status.to_u64(), v, secret)
     } else {
@@ -1334,7 +1406,7 @@ pub fn main() -> u8 {
 // ---------- golden evaluator fixtures (>= 20) ----------
 
 fn code_of(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str, status: u64, body: str) -> u8 {
-    evaluate(exp_status, pointers, types, baseline, baseline.len() > 0, status, body, body.len()).code
+    evaluate(exp_status, pointers, types, baseline, baseline.len() > 0, status, body, body.len(), "").code
 }
 
 test "golden: status+number pass" {
@@ -1461,8 +1533,8 @@ test "regression: invalid check type is config error" {
     assert code_of(200, ["/memberCount"], ["integer"], "", 200, "{\"memberCount\":18}") == 2
 }
 test "regression: empty declared baseline is config error" {
-    assert evaluate(200, [], [], "", true, 200, "{\"id\":42}", 9).code == 2
-    assert evaluate(200, [], [], "   ", true, 200, "{\"id\":42}", 9).code == 2
+    assert evaluate(200, [], [], "", true, 200, "{\"id\":42}", 9, "").code == 2
+    assert evaluate(200, [], [], "   ", true, 200, "{\"id\":42}", 9, "").code == 2
 }
 test "regression: baseline unicode-escaped key matches decoded" {
     assert code_of(200, [], [], "{\"member\\u0043ount\":18}", 200, "{\"memberCount\":18}") == 0
@@ -1500,7 +1572,7 @@ test "regression: nested missing variable named" {
 }
 test "regression: quote secret redacted before json encoding" {
     let secret = "tok\"en-with-quote"
-    let v = mk_verdict(0, [pass_result(secret.clone(), "200", "200")], secret.clone())
+    let v = mk_verdict(0, [pass_result(secret.clone(), "200", "200")], secret.clone(), secret.clone())
     let out = report_json(secret.clone(), "GET", "http://x/$secret", 200, v, secret.clone())
     assert json_valid(out.clone())
     assert !str_contains(out.clone(), secret.clone())
@@ -1509,7 +1581,7 @@ test "regression: quote secret redacted before json encoding" {
     assert !str_contains(text, secret.clone())
 }
 test "regression: short secret does not corrupt json report" {
-    let v = mk_verdict(0, [pass_result("HTTP status", "401", "401")], "")
+    let v = mk_verdict(0, [pass_result("HTTP status", "401", "401")], "", "0")
     let out = report_json("auth", "GET", "http://127.0.0.1:18231/v1", 401, v, "0")
     assert json_valid(out.clone())
     assert str_contains(out.clone(), "\"status\":401")
@@ -1520,7 +1592,7 @@ test "regression: short secret does not corrupt json report" {
 
 test "prop: redaction invariant for generated secrets" (seed: u64, mut t: std.Tape) {
     let secret = "s${t.ascii(16)}\"0\\z"
-    let v = mk_verdict(1, [fail_result(secret.clone(), secret.clone(), "x")], secret.clone())
+    let v = mk_verdict(1, [fail_result(secret.clone(), secret.clone(), "x")], secret.clone(), secret.clone())
     let out = report_json(secret.clone(), "GET", "http://x/$secret", 401, v, secret.clone())
     assert json_valid(out.clone())
     assert !str_contains(out.clone(), secret.clone())
@@ -1580,9 +1652,9 @@ test "prop r2: duplicate decoded keys always error" (seed: u64, mut t: std.Tape)
     assert code_of(200, ["/memberCount"], ["number"], "", 200, "{\"memberCount\":${std.text.show(n)},\"member\\u0043ount\":\"x\"}") == 2
 }
 test "r2: status-only over processing limit is error" {
-    assert evaluate(200, [], [], "", false, 200, "", LIMIT + 1).code == 2
-    assert evaluate(200, [], [], "", false, 200, "", LIMIT).code == 0
-    assert evaluate(500, [], [], "", false, 500, "", LIMIT + 1).code == 2
+    assert evaluate(200, [], [], "", false, 200, "", LIMIT + 1, "").code == 2
+    assert evaluate(200, [], [], "", false, 200, "", LIMIT, "").code == 0
+    assert evaluate(500, [], [], "", false, 500, "", LIMIT + 1, "").code == 2
 }
 test "r2: empty toml key is unknown key" {
     let doc = try { toml.parse("[expect]\n\"\" = \"unexpected\"\nstauts = 200\n")? } catch { _ => return }
@@ -1630,7 +1702,7 @@ test "r3: dup scan many keys sorted not quadratic" {
 test "prop r3: path equal to secret never in report" (seed: u64, mut t: std.Tape) {
     let secret = "p${t.ascii(14)}\"0\\z"
     let path = "requests/$secret.toml"
-    let v = mk_verdict(2, [], "invalid TOML in request file at line 1")
+    let v = mk_verdict(2, [], "invalid TOML in request file at line 1", secret.clone())
     let out = report_json("request", "", "", 0, v, secret.clone())
     assert json_valid(out.clone())
     assert !str_contains(out.clone(), secret.clone())
@@ -1751,7 +1823,7 @@ test "r5: drift diagnostics bounded exact total" {
     // capped, total exact, verdict fail, truncated flagged.
     let baseline = "{\"clubs\":[${fields_json(128)}]}"
     let body = empty_objects_json(10000)
-    let v = evaluate(200, [], [], baseline, true, 200, body.clone(), body.len())
+    let v = evaluate(200, [], [], baseline, true, 200, body.clone(), body.len(), "")
     assert v.code == 1
     assert v.failed_total == 1280000
     assert v.passed_total == 1
@@ -1759,7 +1831,7 @@ test "r5: drift diagnostics bounded exact total" {
     assert v.truncated
     // deterministic: same input, byte-identical JSON report
     let r1 = report_json("drift", "GET", "http://x/clubs", 200, v, "")
-    let v2 = evaluate(200, [], [], baseline, true, 200, body.clone(), body.len())
+    let v2 = evaluate(200, [], [], baseline, true, 200, body.clone(), body.len(), "")
     let r2 = report_json("drift", "GET", "http://x/clubs", 200, v2, "")
     assert r1 == r2
     assert str_contains(r1.clone(), "\"failed\":1280000")
@@ -1776,7 +1848,7 @@ test "r5: many pointer checks stored capped totals exact" {
         types.push("number")
         i += 1
     }
-    let v = evaluate(200, pointers, types, "", false, 200, "{\"id\":42}", 9)
+    let v = evaluate(200, pointers, types, "", false, 200, "{\"id\":42}", 9, "")
     assert v.code == 1
     assert v.failed_total == 500
     assert v.passed_total == 1
@@ -1793,7 +1865,7 @@ test "r5: too many checks is config error" {
         types.push("number")
         i += 1
     }
-    assert evaluate(200, pointers, types, "", false, 200, "{\"id\":42}", 9).code == 2
+    assert evaluate(200, pointers, types, "", false, 200, "{\"id\":42}", 9, "").code == 2
 }
 
 test "r5: diagnostic fields length capped" {
@@ -1804,7 +1876,7 @@ test "r5: diagnostic fields length capped" {
         i += 1
     }
     let baseline = "{\"$key\":1}"
-    let v = evaluate(200, [], [], baseline, true, 200, "{}", 2)
+    let v = evaluate(200, [], [], baseline, true, 200, "{}", 2, "")
     assert v.code == 1
     assert v.results.len() == 2
     for r in v.results {
@@ -1819,7 +1891,7 @@ test "prop r5: drift total exact stored bounded" (seed: u64, mut t: std.Tape) {
     let elems = 1 + t.pick(300)
     let baseline = "{\"clubs\":[${fields_json(fields)}]}"
     let body = empty_objects_json(elems)
-    let v = evaluate(200, [], [], baseline, true, 200, body.clone(), body.len())
+    let v = evaluate(200, [], [], baseline, true, 200, body.clone(), body.len(), "")
     assert v.code == 1
     assert v.failed_total == fields * elems
     assert v.results.len() <= MAX_DIAGNOSTICS
@@ -1844,4 +1916,99 @@ test "r5: bounded read caps oversize without full load" {
         let missing = read_bounded_text("nope.txt", 1024)
         assert missing.state == 1
     }
+}
+
+// ---------- Sol R6 regressions ----------
+
+fn repeat_str(ch: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        out.push(ch.clone())
+        i += 1
+    }
+    out
+}
+
+test "r6: secret straddling diagnostic and error cutoffs redacted" {
+    let secret = "straddle-secret-0123456789abcdef"
+    // Diagnostic name "contract /<key>": secret ends 1 byte past 512.
+    let key = "${repeat_str("k", 471)}$secret${repeat_str("t", 64)}"
+    let baseline = "{\"$key\":1}"
+    let v = evaluate(200, [], [], baseline, true, 200, "{}", 2, secret.clone())
+    assert v.code == 1
+    let out = report_json("x", "GET", "http://x/", 200, v, secret.clone())
+    assert json_valid(out.clone())
+    assert !str_contains(out.clone(), secret.clone())
+    assert !str_contains(out.clone(), secret[0..secret.len() - 1].clone())
+    let text = report_text("x", "GET", "http://x/", 200, v, 1, secret.clone())
+    assert !str_contains(text.clone(), secret.clone())
+    assert !str_contains(text.clone(), secret[0..secret.len() - 1].clone())
+    // Error string: secret ends 1 byte past the 1024 cutoff.
+    let err = "${repeat_str("f", 993)}$secret${repeat_str("t", 64)}"
+    let v2 = mk_verdict(2, [], err, secret.clone())
+    let out2 = report_json("x", "GET", "http://x/", 0, v2, secret.clone())
+    assert json_valid(out2.clone())
+    assert !str_contains(out2.clone(), secret.clone())
+    assert !str_contains(out2.clone(), secret[0..secret.len() - 1].clone())
+    let text2 = report_text("x", "GET", "http://x/", 0, v2, 0, secret.clone())
+    assert !str_contains(text2.clone(), secret[0..secret.len() - 1].clone())
+}
+
+test "prop r6: secret at any offset around cutoffs never leaks" (seed: u64, mut t: std.Tape) {
+    let secret = "s${t.ascii(20)}-tail"
+    let pad512 = 430 + t.pick(160)
+    let field = "${repeat_str("k", pad512)}$secret${repeat_str("t", 80)}"
+    let pad1024 = 940 + t.pick(160)
+    let err = "${repeat_str("f", pad1024)}$secret${repeat_str("t", 80)}"
+    let v = mk_verdict(1, [fail_result(field.clone(), field.clone(), field.clone())], err, secret.clone())
+    let out = report_json(field.clone(), "GET", "http://x/$field", 200, v, secret.clone())
+    assert json_valid(out.clone())
+    assert !str_contains(out.clone(), secret.clone())
+    assert !str_contains(out.clone(), secret[0..secret.len() - 1].clone())
+    let text = report_text(field.clone(), "GET", "http://x/$field", 200, v, 1, secret.clone())
+    assert !str_contains(text.clone(), secret.clone())
+    assert !str_contains(text.clone(), secret[0..secret.len() - 1].clone())
+}
+
+test "r6: expanded headers cumulative limit" {
+    let big = repeat_str("x", 100000)
+    // Two 100k headers cross the 128KiB cumulative budget.
+    let over = expand_headers(["h0", "h1"], ["{{big}}", "{{big}}"], ["big"], [big.clone()])
+    assert over.error.len() > 0
+    assert str_contains(over.error.clone(), "expanded headers")
+    // One fits; small headers accumulate fine.
+    let one = expand_headers(["h0"], ["{{big}}"], ["big"], [big.clone()])
+    assert one.error.len() == 0
+    assert one.values[0].len() == 100000
+    let small = expand_headers(["a", "b"], ["1", "2"], [], [])
+    assert small.error.len() == 0
+    assert small.values.len() == 2
+    // Expansion errors still surface by name.
+    let missing = expand_headers(["a"], ["{{nope}}"], [], [])
+    assert str_contains(missing.error.clone(), "missing required variable: nope")
+}
+
+test "r6: budget exhausted totals are lower bounds flagged" {
+    // 128 required fields x 32,000 empty objects = 4,096,000 true
+    // mismatches; the 4M visit budget stops counting first.
+    let baseline = "{\"clubs\":[${fields_json(128)}]}"
+    let body = empty_objects_json(32000)
+    let v = evaluate(200, [], [], baseline, true, 200, body.clone(), body.len(), "")
+    assert v.code == 1
+    assert v.budget_exhausted
+    assert v.truncated
+    assert v.failed_total > 0
+    assert v.failed_total < 4096000
+    assert str_contains(v.error.clone(), "budget")
+    let out = report_json("drift", "GET", "http://x/clubs", 200, v, "")
+    assert str_contains(out.clone(), "\"budget_exhausted\":true")
+    assert str_contains(out.clone(), "\"totals_exact\":false")
+    // Exact-total case: neither flag confusion.
+    let body2 = empty_objects_json(100)
+    let v2 = evaluate(200, [], [], baseline, true, 200, body2.clone(), body2.len(), "")
+    assert !v2.budget_exhausted
+    let out2 = report_json("drift", "GET", "http://x/clubs", 200, v2, "")
+    assert str_contains(out2.clone(), "\"budget_exhausted\":false")
+    assert str_contains(out2.clone(), "\"totals_exact\":true")
 }
