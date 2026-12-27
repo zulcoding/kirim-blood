@@ -1,0 +1,8 @@
+version = 1
+name = "Get club (contract)"
+method = "GET"
+url = "{{baseUrl}}/v1/clubs/42"
+
+[expect]
+status = 200
+baseline = "contracts/get-club.json"

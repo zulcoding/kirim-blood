@@ -1,0 +1,11 @@
+version = 1
+name = "Get club"
+method = "GET"
+url = "{{baseUrl}}/v1/clubs/42"
+
+[expect]
+status = 200
+
+[[expect.json]]
+pointer = "/memberCount"
+type = "number"

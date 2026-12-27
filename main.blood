@@ -1,0 +1,682 @@
+namespace kirim
+
+// Kirim slice 0 — CLI contract proof (Blood 0.0.24 pinned).
+// Tiny Git-native API client: TOML request files, declarative checks,
+// response contract comparison. Expected contract comes from the request
+// file / baseline file only — never derived from the actual response.
+// Transport: Blood pkg/http client (TLS unaudited; libcurl FFI is
+// milestone 1). No GUI, no Wasm, no importer yet. Design: Astra Pro
+// Kirim-Design.html; slice spec: Astra High R2 90/100.
+
+const LIMIT: u64 = 2097152
+const VERSION: str = "0.1.0"
+
+struct CheckResult {
+    name: str,
+    expected: str,
+    actual: str,
+    pass: bool,
+}
+
+struct Verdict {
+    code: u8,
+    results: Vec<CheckResult>,
+    error: str,
+}
+
+fn pass_result(name: str, expected: str, actual: str) -> CheckResult {
+    CheckResult { name: name.clone(), expected: expected.clone(), actual: actual.clone(), pass: true }
+}
+
+fn fail_result(name: str, expected: str, actual: str) -> CheckResult {
+    CheckResult { name: name.clone(), expected: expected.clone(), actual: actual.clone(), pass: false }
+}
+
+// ---------- JSON evaluation (pure, deterministic) ----------
+
+fn kind_name(k: std.json.Kind) -> str {
+    if k is .Null {
+        "null"
+    } else if k is .Bool {
+        "boolean"
+    } else if k is .Number {
+        "number"
+    } else if k is .Str {
+        "string"
+    } else if k is .Array {
+        "array"
+    } else {
+        "object"
+    }
+}
+
+fn json_valid(body: str) -> bool {
+    let cur = std.json.Cursor.new(std.bytes.of_str(body.clone()))
+    try {
+        let _ = cur.kind()?
+        cur.skip_value()?
+        cur.at_end()
+    } catch { _ => false }
+}
+
+fn unescape_pointer(seg: str) -> str {
+    seg.replace("~1", "/").replace("~0", "~")
+}
+
+fn pointer_kind(root: std.json.Cursor, pointer: str) -> Option<str> {
+    if pointer.len() == 0 {
+        let k = try { root.kind()? } catch { _ => return .None }
+        return .Some(kind_name(k))
+    }
+    if !pointer.starts_with("/") {
+        return .None
+    }
+    let rest = pointer[1..pointer.len()].clone()
+    let slash = try { rest.find("/")? } catch { _ => rest.len() }
+    let seg = unescape_pointer(rest[0..slash].clone())
+    let tail = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "" }
+    let k = try { root.kind()? } catch { _ => return .None }
+    if k is .Object {
+        let found = try { root.get_field(seg)? } catch { _ => return .None }
+        let next = found ?? return .None
+        return pointer_kind(next, tail)
+    }
+    if k is .Array {
+        let idx = try { std.text.parse_u64(seg)? } catch { _ => return .None }
+        let next = try { root.index(idx)? } catch { _ => return .None }
+        return pointer_kind(next, tail)
+    }
+    .None
+}
+
+fn field_key(f: std.json.Field) -> str {
+    let raw = try { std.text.from_utf8_slice(f.key_raw)? } catch { _ => return "" }
+    if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        return raw[1..raw.len() - 1].clone().replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    raw
+}
+
+// Contract comparison: baseline structure is the contract. Required
+// fields must exist with the same JSON type; value changes pass; added
+// fields pass; missing / type change / non-nullable -> null fail.
+fn compare_contract(base: std.json.Cursor, actual: std.json.Cursor, path: str, depth: u64) -> Vec<CheckResult> {
+    let out: Vec<CheckResult> = []
+    if depth > 64 {
+        out.push(fail_result("contract $path", "depth <= 64", "depth exceeded"))
+        return out
+    }
+    let bk = try { base.kind()? } catch { _ => return out }
+    let ak = try { actual.kind()? } catch { _ => {
+        out.push(fail_result("contract $path", kind_name(bk), "invalid"))
+        return out
+    } }
+    if kind_name(bk) != kind_name(ak) {
+        out.push(fail_result("contract $path", kind_name(bk), kind_name(ak)))
+        return out
+    }
+    if bk is .Object {
+        let c = base
+        while true {
+            let f = try { c.next_field()? } catch { _ => break }
+            let field = f ?? break
+            let key = field_key(field)
+            let child_path = "$path/$key"
+            let found = try { actual.get_field(key.clone())? } catch { _ => .None }
+            if found is .Some(av) {
+                for r in compare_contract(field.value, av, child_path, depth + 1) {
+                    out.push(CheckResult { name: r.name.clone(), expected: r.expected.clone(), actual: r.actual.clone(), pass: r.pass })
+                }
+            } else {
+                let ek = try { field.value.kind()? } catch { _ => .Null }
+                out.push(fail_result("contract $child_path", kind_name(ek), "missing"))
+            }
+        }
+        return out
+    }
+    if bk is .Array {
+        let template = try { base.index(0)? } catch { _ => return out }
+        let c = actual
+        let i: u64 = 0
+        while true {
+            let e = try { c.next_elem()? } catch { _ => break }
+            let elem = e ?? break
+            for r in compare_contract(template, elem, "$path/${std.text.show(i)}", depth + 1) {
+                out.push(CheckResult { name: r.name.clone(), expected: r.expected.clone(), actual: r.actual.clone(), pass: r.pass })
+            }
+            i += 1
+        }
+        if i == 0 {
+            out.push(fail_result("contract $path", "non-empty array", "empty array"))
+        }
+        return out
+    }
+    out
+}
+
+fn evaluate(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str, actual_status: u64, body: str) -> Verdict {
+    let results: Vec<CheckResult> = []
+    if body.len() > LIMIT {
+        return Verdict { code: 2, results: results, error: "response body ${std.text.show(body.len())} bytes exceeds processing limit ${std.text.show(LIMIT)}" }
+    }
+    if exp_status >= 0 {
+        results.push(CheckResult {
+            name: "HTTP status",
+            expected: std.text.show(exp_status),
+            actual: std.text.show(actual_status),
+            pass: actual_status == exp_status.to_u64(),
+        })
+    }
+    let needs_json = pointers.len() > 0 || baseline.len() > 0
+    if needs_json && !json_valid(body.clone()) {
+        return Verdict { code: 2, results: results, error: "response body is not valid JSON" }
+    }
+    if baseline.len() > 0 && !json_valid(baseline.clone()) {
+        return Verdict { code: 2, results: results, error: "baseline contract is not valid JSON" }
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(body.clone()))
+    let i: u64 = 0
+    while i < pointers.len() {
+        let pointer = pointers[i].clone()
+        let want = types[i].clone()
+        let found = pointer_kind(root, pointer.clone())
+        if found is .Some(got) {
+            results.push(CheckResult { name: pointer, expected: want.clone(), actual: got.clone(), pass: got == want })
+        } else {
+            results.push(fail_result(pointer, want, "missing"))
+        }
+        i += 1
+    }
+    if baseline.len() > 0 {
+        let base = std.json.Cursor.new(std.bytes.of_str(baseline.clone()))
+        let findings = compare_contract(base, root, "", 0)
+        if findings.len() == 0 {
+            results.push(pass_result("contract", "compatible", "compatible"))
+        } else {
+            for r in findings {
+                results.push(CheckResult { name: r.name.clone(), expected: r.expected.clone(), actual: r.actual.clone(), pass: r.pass })
+            }
+        }
+    }
+    let all_pass = true
+    for r in results {
+        if !r.pass {
+            all_pass = false
+        }
+    }
+    Verdict { code: if all_pass { 0 } else { 1 }, results: results, error: "" }
+}
+
+// ---------- variables / env ----------
+
+fn substitute(text: str, names: Vec<str>, values: Vec<str>) -> Option<str> {
+    let out = text.clone()
+    while true {
+        let start = try { out.find("{{")? } catch { _ => break }
+        let rest = out[start + 2..out.len()].clone()
+        let end_rel = try { rest.find("}}")? } catch { _ => return .None }
+        let var_name = rest[0..end_rel].clone().trim()
+        let value = ""
+        let found = false
+        let i: u64 = 0
+        while i < names.len() {
+            if names[i] == var_name {
+                value = values[i].clone()
+                found = true
+            }
+            i += 1
+        }
+        if !found {
+            return .None
+        }
+        let next = out[0..start].clone()
+        next.push(value)
+        next.push(rest[end_rel + 2..rest.len()].clone())
+        out = next
+    }
+    .Some(out)
+}
+
+fn missing_var(text: str, names: Vec<str>) -> str {
+    let rest = text.clone()
+    while true {
+        let start = try { rest.find("{{")? } catch { _ => return "" }
+        let tail = rest[start + 2..rest.len()].clone()
+        let end_rel = try { tail.find("}}")? } catch { _ => return "" }
+        let var_name = tail[0..end_rel].clone().trim()
+        if !names.contains(var_name.clone()) {
+            return var_name
+        }
+        rest = tail[end_rel + 2..tail.len()].clone()
+    }
+    ""
+}
+
+fn value_to_str(v: toml.Value) -> Option<str> {
+    match v {
+        .Str { v: s } => .Some(s.clone()),
+        .Int { v: n } => .Some(std.text.show(n)),
+        .Bool { v: b } => .Some(if b { "true" } else { "false" }),
+        .Float { v: f } => .Some(std.text.show(f)),
+        _ => .None,
+    }
+}
+
+fn collect_vars(table: toml.Value, mut names: Vec<str>, mut values: Vec<str>) -> (Vec<str>, Vec<str>) {
+    if table is .Table { entries: entries } {
+        for e in entries {
+            if value_to_str(e.value) is .Some(s) {
+                names.push(e.key.clone())
+                values.push(s)
+            }
+        }
+    }
+    (names.clone(), values.clone())
+}
+
+fn dirname(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path[i - 1..i] == "/" {
+            return path[0..i - 1].clone()
+        }
+        i -= 1
+    }
+    "."
+}
+
+fn collection_root(request_path: str) -> str {
+    let dir = dirname(request_path)
+    if dir.ends_with("/requests") {
+        return dirname(dir)
+    }
+    if dir == "requests" {
+        return "."
+    }
+    dir
+}
+
+fn scrub(text: str, secret: str) -> str {
+    if secret.len() == 0 {
+        return text.clone()
+    }
+    text.replace(secret, "***")
+}
+
+// ---------- report ----------
+
+fn report_text(name: str, method: str, url: str, status: u64, v: Verdict, ms: u64) -> str {
+    let out = "Kirim · $name\n$method $url\n"
+    if status > 0 {
+        out.push("HTTP ${std.text.show(status)} · ${std.text.show(ms)} ms\n\n")
+    }
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for r in v.results {
+        if r.pass {
+            passed += 1
+            out.push("PASS  ${r.name}  expected ${r.expected}  received ${r.actual}\n")
+        } else {
+            failed += 1
+            out.push("FAIL  ${r.name}  expected ${r.expected}  received ${r.actual}\n")
+        }
+    }
+    if v.error.len() > 0 {
+        out.push("ERROR ${v.error}\n")
+    }
+    out.push("\n${std.text.show(passed)} passed · ${std.text.show(failed)} failed\n")
+    out
+}
+
+fn report_json(name: str, method: str, url: str, status: u64, v: Verdict) -> str {
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for r in v.results {
+        if r.pass {
+            passed += 1
+        } else {
+            failed += 1
+        }
+    }
+    let verdict = if v.code == 0 { "pass" } else if v.code == 1 { "fail" } else { "error" }
+    let out = "{\"name\":"
+    out.push(std.json.encode(name))
+    out.push(",\"method\":")
+    out.push(std.json.encode(method))
+    out.push(",\"url\":")
+    out.push(std.json.encode(url))
+    out.push(",\"status\":")
+    out.push(std.text.show(status))
+    out.push(",\"verdict\":")
+    out.push(std.json.encode(verdict))
+    out.push(",\"exit_code\":")
+    out.push(std.text.show(v.code.to_u64()))
+    out.push(",\"passed\":")
+    out.push(std.text.show(passed))
+    out.push(",\"failed\":")
+    out.push(std.text.show(failed))
+    out.push(",\"error\":")
+    out.push(std.json.encode(v.error.clone()))
+    out.push(",\"checks\":[")
+    let first = true
+    for r in v.results {
+        if first {
+            first = false
+        } else {
+            out.push(",")
+        }
+        out.push("{\"name\":")
+        out.push(std.json.encode(r.name.clone()))
+        out.push(",\"expected\":")
+        out.push(std.json.encode(r.expected.clone()))
+        out.push(",\"actual\":")
+        out.push(std.json.encode(r.actual.clone()))
+        out.push(",\"pass\":")
+        out.push(if r.pass { "true" } else { "false" })
+        out.push("}")
+    }
+    out.push("]}\n")
+    out
+}
+
+// ---------- CLI ----------
+
+fn usage() -> str {
+    "kirim $VERSION — tiny Git-native API client (Blood)\n\nusage:\n  kirim run <request.toml> [--env <name>] [--format text|json]\n  kirim --help\n  kirim --version\n\nexit codes: 0 all checks pass · 1 assertion/contract failure · 2 execution/evaluation error\n"
+}
+
+fn method_of(name: str) -> Option<http.Method> {
+    if name == "GET" {
+        .Some(.Get)
+    } else if name == "POST" {
+        .Some(.Post)
+    } else if name == "PUT" {
+        .Some(.Put)
+    } else if name == "PATCH" {
+        .Some(.Patch)
+    } else if name == "DELETE" {
+        .Some(.Delete)
+    } else if name == "HEAD" {
+        .Some(.Head)
+    } else {
+        .None
+    }
+}
+
+fn fail2(format: str, name: str, method: str, url: str, message: str, secret: str) -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let v = Verdict { code: 2, results: [], error: message.clone() }
+    let text = if format == "json" {
+        report_json(name, method, url, 0, v)
+    } else {
+        report_text(name, method, url, 0, v, 0)
+    }
+    std.sys.Stdio.write_out(scrub(text, secret))?
+    2
+}
+
+fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client }
+    fails { std.sys.IoError }
+{
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        std.sys.Stdio.write_out("kirim $VERSION\n")?
+        return 0
+    }
+    if args[0] != "run" && args[0] != "check" {
+        std.sys.Stdio.eprintln("unknown command: ${args[0]}")
+        std.sys.Stdio.write_out(usage())?
+        return 2
+    }
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("missing request file")
+        return 2
+    }
+    let request_path = args[1].clone()
+    let env_name = ""
+    let format = "text"
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--env" && i + 1 < args.len() {
+            env_name = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--format" && i + 1 < args.len() {
+            format = args[i + 1].clone()
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("unknown option: ${args[i]}")
+            return 2
+        }
+    }
+    if format != "text" && format != "json" {
+        std.sys.Stdio.eprintln("unknown format: $format")
+        return 2
+    }
+
+    let req_text = try { std.sys.Fs.read_text(request_path.clone())? } catch { _ => {
+        return fail2(format, request_path.clone(), "", "", "cannot read request file: $request_path", "")?
+    } }
+    let doc = try { toml.parse(req_text)? } catch { e => {
+        return fail2(format, request_path.clone(), "", "", "invalid TOML in $request_path at line ${std.text.show(e.line)}: ${e.msg}", "")?
+    } }
+    let name = doc.get_str("name") ?? request_path.clone()
+    let method_name = doc.get_str("method") ?? "GET"
+    let raw_url = doc.get_str("url") ?? ""
+    if raw_url.len() == 0 {
+        return fail2(format, name, method_name, "", "request file has no url", "")?
+    }
+    let method = method_of(method_name.clone()) ?? {
+        return fail2(format, name, method_name.clone(), "", "unsupported method: $method_name", "")?
+    }
+
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    let root = collection_root(request_path.clone())
+    if env_name.len() > 0 {
+        let env_path = "$root/environments/$env_name.toml"
+        let env_text = try { std.sys.Fs.read_text(env_path.clone())? } catch { _ => {
+            return fail2(format, name, method_name, "", "cannot read environment file: $env_path", "")?
+        } }
+        let env_doc = try { toml.parse(env_text)? } catch { e => {
+            return fail2(format, name, method_name, "", "invalid TOML in $env_path at line ${std.text.show(e.line)}: ${e.msg}", "")?
+        } }
+        if env_doc.get_table("variables") is .Some(vars) {
+            let (n2, v2) = collect_vars(vars, mut names, mut values)
+            names = n2
+            values = v2
+        }
+    }
+
+    let url = substitute(raw_url.clone(), names.clone(), values.clone()) ?? {
+        let mv = missing_var(raw_url.clone(), names.clone())
+        return fail2(format, name, method_name, raw_url.clone(), "missing required variable: $mv (use --env)", "")?
+    }
+
+    let exp_status: i64 = -1
+    let pointers: Vec<str> = []
+    let types: Vec<str> = []
+    let baseline = ""
+    if doc.get_table("expect") is .Some(exp) {
+        if exp.get_int("status") is .Some(s) {
+            exp_status = s
+        }
+        if exp.get_array("json") is .Some(checks) {
+            for c in checks {
+                if c.get_str("pointer") is .Some(p) {
+                    pointers.push(p)
+                    types.push(c.get_str("type") ?? "")
+                }
+            }
+        }
+        if exp.get_str("baseline") is .Some(b) {
+            let bpath = if b.starts_with("/") { b } else { "$root/$b" }
+            baseline = try { std.sys.Fs.read_text(bpath.clone())? } catch { _ => {
+                return fail2(format, name, method_name, url.clone(), "cannot read baseline contract: $bpath", "")?
+            } }
+        }
+    }
+
+    let secret = ""
+    let req = http.ClientRequest.new(method, url.clone())
+    req = req.with_max_response_bytes(16777216)
+    req = req.with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 10000 })
+    if doc.get_table("headers") is .Some(headers) {
+        if headers is .Table { entries: entries } {
+            for e in entries {
+                if value_to_str(e.value) is .Some(raw_v) {
+                    let hv = substitute(raw_v.clone(), names.clone(), values.clone()) ?? {
+                        let mv = missing_var(raw_v.clone(), names.clone())
+                        return fail2(format, name, method_name, url.clone(), "missing required variable: $mv (use --env)", secret)?
+                    }
+                    req = try { req.with_header(e.key.clone(), hv)? } catch { _ => {
+                        return fail2(format, name, method_name, url.clone(), "invalid header: ${e.key}", secret)?
+                    } }
+                }
+            }
+        }
+    }
+    if doc.get_table("auth") is .Some(auth) {
+        let auth_type = auth.get_str("type") ?? ""
+        if auth_type == "bearer" {
+            let secret_name = auth.get_str("secret") ?? ""
+            secret = std.sys.Env.var(secret_name.clone()) ?? {
+                return fail2(format, name, method_name, url.clone(), "missing secret environment variable: $secret_name", "")?
+            }
+            req = try { req.with_bearer(secret.clone())? } catch { _ => {
+                return fail2(format, name, method_name, url.clone(), "invalid bearer credential", secret)?
+            } }
+        } else if auth_type.len() > 0 {
+            return fail2(format, name, method_name, url.clone(), "unsupported auth type: $auth_type", "")?
+        }
+    }
+    if doc.get_str("body") is .Some(raw_body) {
+        let body_text = substitute(raw_body.clone(), names.clone(), values.clone()) ?? {
+            let mv = missing_var(raw_body.clone(), names.clone())
+            return fail2(format, name, method_name, url.clone(), "missing required variable: $mv (use --env)", secret)?
+        }
+        req = req.with_text_body(body_text)
+    }
+
+    let started = std.perf.now_ns()
+    let resp = try { http.Client.execute(req)? } catch { e => {
+        return fail2(format, name, method_name, url.clone(), "transport error: ${e.describe()}", secret)?
+    } }
+    let ms = (std.perf.now_ns() - started) / 1000000
+    let body = try { std.text.from_utf8_slice(resp.body)? } catch { _ => {
+        return fail2(format, name, method_name, url.clone(), "response body is not valid UTF-8", secret)?
+    } }
+    let v = evaluate(exp_status, pointers, types, baseline, resp.status.to_u64(), body)
+    let text = if format == "json" {
+        report_json(name, method_name, url.clone(), resp.status.to_u64(), v)
+    } else {
+        report_text(name, method_name, url.clone(), resp.status.to_u64(), v, ms)
+    }
+    std.sys.Stdio.write_out(scrub(text, secret))?
+    v.code
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        try { run_cli(std.os.args())? } catch { _ => 2 }
+    }
+}
+
+// ---------- golden evaluator fixtures (>= 20) ----------
+
+fn code_of(exp_status: i64, pointers: Vec<str>, types: Vec<str>, baseline: str, status: u64, body: str) -> u8 {
+    evaluate(exp_status, pointers, types, baseline, status, body).code
+}
+
+test "golden: status+number pass" {
+    assert code_of(200, ["/memberCount"], ["number"], "", 200, "{\"memberCount\":18}") == 0
+}
+test "golden: string memberCount fails" {
+    assert code_of(200, ["/memberCount"], ["number"], "", 200, "{\"memberCount\":\"18\"}") == 1
+}
+test "golden: missing memberCount fails" {
+    assert code_of(200, ["/memberCount"], ["number"], "", 200, "{\"id\":42}") == 1
+}
+test "golden: null memberCount fails" {
+    assert code_of(200, ["/memberCount"], ["number"], "", 200, "{\"memberCount\":null}") == 1
+}
+test "golden: expected 200 actual 500 fails" {
+    assert code_of(200, [], [], "", 500, "{\"error\":\"boom\"}") == 1
+}
+test "golden: expected 404 actual 404 passes" {
+    assert code_of(404, [], [], "", 404, "{\"error\":\"not found\"}") == 0
+}
+test "golden: invalid JSON is error" {
+    assert code_of(200, ["/memberCount"], ["number"], "", 200, "{\"memberCount\":") == 2
+}
+test "golden: trailing garbage JSON is error" {
+    assert code_of(200, ["/memberCount"], ["number"], "", 200, "{\"memberCount\":18} junk") == 2
+}
+test "golden: nested pointer" {
+    assert code_of(200, ["/club/memberCount"], ["number"], "", 200, "{\"club\":{\"memberCount\":3}}") == 0
+}
+test "golden: array index pointer" {
+    assert code_of(200, ["/clubs/0/name"], ["string"], "", 200, "{\"clubs\":[{\"name\":\"Garuda\"}]}") == 0
+}
+test "golden: boolean type" {
+    assert code_of(200, ["/active"], ["boolean"], "", 200, "{\"active\":true}") == 0
+}
+test "golden: null type" {
+    assert code_of(200, ["/deletedAt"], ["null"], "", 200, "{\"deletedAt\":null}") == 0
+}
+test "golden: contract identical passes" {
+    assert code_of(200, [], [], "{\"id\":42,\"memberCount\":18}", 200, "{\"id\":42,\"memberCount\":18}") == 0
+}
+test "golden: contract reordered passes" {
+    assert code_of(200, [], [], "{\"id\":42,\"memberCount\":18}", 200, "{\"memberCount\":18,\"id\":42}") == 0
+}
+test "golden: contract value change passes" {
+    assert code_of(200, [], [], "{\"id\":42,\"memberCount\":18}", 200, "{\"id\":43,\"memberCount\":99}") == 0
+}
+test "golden: contract added field passes" {
+    assert code_of(200, [], [], "{\"id\":42}", 200, "{\"id\":42,\"extra\":\"new\"}") == 0
+}
+test "golden: contract required missing fails" {
+    assert code_of(200, [], [], "{\"id\":42,\"memberCount\":18}", 200, "{\"id\":42}") == 1
+}
+test "golden: contract type change fails" {
+    assert code_of(200, [], [], "{\"memberCount\":18}", 200, "{\"memberCount\":\"18\"}") == 1
+}
+test "golden: contract non-nullable to null fails" {
+    assert code_of(200, [], [], "{\"memberCount\":18}", 200, "{\"memberCount\":null}") == 1
+}
+test "golden: contract nested type change fails" {
+    assert code_of(200, [], [], "{\"club\":{\"memberCount\":18}}", 200, "{\"club\":{\"memberCount\":\"18\"}}") == 1
+}
+test "golden: contract array element type change fails" {
+    assert code_of(200, [], [], "{\"clubs\":[{\"memberCount\":18}]}", 200, "{\"clubs\":[{\"memberCount\":\"18\"}]}") == 1
+}
+test "golden: contract array value change passes" {
+    assert code_of(200, [], [], "{\"clubs\":[{\"memberCount\":18}]}", 200, "{\"clubs\":[{\"memberCount\":20},{\"memberCount\":21}]}") == 0
+}
+test "golden: contract empty array fails" {
+    assert code_of(200, [], [], "{\"clubs\":[{\"memberCount\":18}]}", 200, "{\"clubs\":[]}") == 1
+}
+test "golden: invalid baseline is error" {
+    assert code_of(200, [], [], "{oops", 200, "{\"id\":42}") == 2
+}
+test "golden: substitute known and missing vars" {
+    let ok = substitute("{{baseUrl}}/v1", ["baseUrl"], ["http://x"]) ?? ""
+    assert ok == "http://x/v1"
+    assert substitute("{{nope}}/v1", ["baseUrl"], ["http://x"]) is .None
+    assert missing_var("{{nope}}/v1", ["baseUrl"]) == "nope"
+}
+test "golden: scrub removes secret" {
+    assert scrub("token abc123 end", "abc123") == "token *** end"
+    assert scrub("plain", "") == "plain"
+}

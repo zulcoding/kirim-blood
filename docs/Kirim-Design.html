@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Kirim · A three-platform API client design</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#202328;--paper:#f5f5f2;--purple:#6047c2;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;--light:#eaeaf3;--sub:#a2a6b8;--rim:#31343f;--dark:#191b23;--violet:#bca6ff;--mint:#63dfbc;--red:#ff958c;--gold:#ffca83}
+body{margin:0;color:var(--ink);background:var(--paper);font:15px/1.48 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+button,select{font:inherit;color:inherit;cursor:pointer;background:none;border:none;padding:0}button:focus-visible,select:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #9871fc;outline-offset:2px}
+main{max-width:1330px;margin:0 auto;padding:0 4.3% 38px}
+.flex,.group,.seg,button,.brand,.meta,.tabbar,.crumb,.route,.file,.dotlabel,.editorTitle,.statusbar{display:flex;align-items:center;gap:9px}
+.flex{justify-content:space-between}.group{flex-wrap:wrap}
+svg{width:16px;height:16px;flex:none;vertical-align:middle}
+.mast{min-height:87px;gap:18px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center}
+.brand{letter-spacing:-1px;font-size:25px;font-weight:740;gap:9px}
+.brand svg{height:34px;width:34px}.brand small{font-size:12px;font-weight:450;letter-spacing:0;color:#676677;border-left:1px solid #cccbd2;padding-left:14px;margin-left:6px}
+.seg{background:#e6e6e3;border-radius:10px;padding:4px;gap:1px}
+.seg button{padding:8px 18px;font-size:14px;line-height:1.35;border-radius:7px;color:#5b5c65;font-weight:500}
+.seg button:hover{background:#eeefef}.seg button[aria-pressed=true]{box-shadow:0 1px 5px #22223517;background:white;color:#34205f;font-weight:650}
+.notesLink{justify-self:end;text-decoration:none;color:#565663;font-weight:550;font-size:14px}.notesLink:hover{color:var(--purple)}
+.demoBar{border-top:1px solid #dbdbd8;padding:18px 0;font-size:14px;gap:10px;flex-wrap:wrap}
+.dotlabel{color:#535565;gap:7px}.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:currentColor}
+.note{color:#696b77;font-size:13px}.demoBar label{color:#5d6069;font-size:13px}
+select{background:white;border:1px solid #cfcfd6;border-radius:7px;padding:7px 12px;font-size:13px;font-weight:600}
+#app{border-radius:15px;overflow:hidden;box-shadow:0 15px 28px -14px #22233647,0 3px 6px #23243312;background:var(--dark);color:var(--light);--sub:#aaadbe;border:1px solid #20212b;font-size:14px}
+.frame{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:14px;background:#22242e;border-bottom:1px solid var(--rim);padding:13px 19px;font-size:12.5px;color:var(--sub);min-height:46px}
+.frame>div:last-child{justify-self:end}.frameTitle{color:#dfe0ec;text-align:center}.chrome{display:flex;gap:7px}.chrome i{width:11px;height:11px;border-radius:50%;background:#fa766b}.chrome i:nth-child(2){background:#efbd55}.chrome i:nth-child(3){background:#65cd91}
+.shell{display:grid;grid-template-columns:205px minmax(0,1fr);min-height:447px}
+.side{background:#15171e;border-right:1px solid var(--rim);padding:24px 12px 15px;display:flex;flex-direction:column}
+.side h3{font-size:11px;letter-spacing:1.4px;text-transform:uppercase;color:#9296a9;margin:0 9px 14px;font-weight:650}
+.folder{font-weight:600;font-size:14px;margin:3px 8px 11px;display:flex;align-items:center;gap:9px}
+.side button{color:#c1c3d0;text-align:left;font-size:13px;width:100%;padding:10px 8px;margin:2px 0;gap:9px;border-radius:6px;white-space:nowrap}
+#app button:hover{background:#ffffff0d;color:white}.side button.selected{background:#322e46;color:#f1ebff}
+.method{color:var(--mint);font:bold 12px var(--mono);min-width:35px;display:inline-block}.post{color:var(--gold)}
+.sideFoot{margin-top:auto;display:flex;flex-direction:column;gap:4px;color:var(--sub);font-size:12px;padding:12px 8px 3px}.sideFoot .file{color:#dedfed;font-size:13px}
+.work{display:flex;flex-direction:column;min-width:0}
+#mainBody{display:flex;flex-direction:column;flex:1;min-width:0}
+.crumb{margin:18px 20px;color:var(--sub);font-size:13px;gap:8px;flex-wrap:wrap}.crumb strong{color:var(--light);font-weight:570}.crumb>span{color:#74798c}
+.route{padding:0 20px 19px;gap:10px;border-bottom:1px solid var(--rim)}
+.url{border-radius:8px;background:#101219;border:1px solid #373946;display:flex;align-items:center;gap:13px;padding:12px 14px;flex:1;min-width:0;overflow:auto;font:13.5px var(--mono);white-space:nowrap}
+.url .method{border-right:1px solid #393a45;padding-right:14px;font-size:13px}
+.btn{padding:0 19px;height:42px;border-radius:8px;background:#bda6ff;color:#25183d;font-size:14px;font-weight:650;justify-content:center;flex:none}
+#app button.btn:hover{background:#d0c0ff;color:#151221}button:disabled{cursor:progress;opacity:.7}
+.panels{display:grid;grid-template-columns:47% 53%;flex:1;min-height:320px}
+.pane{min-width:0;display:flex;flex-direction:column}.pane+.pane{border-left:1px solid var(--rim);background:#171920}
+.editorTitle{min-height:51px;padding:14px 19px 6px;gap:12px;justify-content:space-between;flex-wrap:wrap}
+.editorTitle strong{font-size:14px;font-weight:620}.meta{gap:11px;color:var(--sub);font:12px var(--mono);flex-wrap:wrap}
+.pill{border-radius:5px;padding:4px 7px;color:var(--mint);background:#14332f;font:bold 12px var(--mono)}.pill.bad{color:#ffb399;background:#392627}
+.violet,.jsonKey{color:var(--violet)}.mute{color:var(--sub)}.good,.jsonStr{color:var(--mint)}.bad{color:var(--red)}.gold,.jsonNum{color:var(--gold)}
+.tabbar{gap:15px;padding:0 19px;border-bottom:1px solid var(--rim);flex-wrap:wrap}
+.tabbar button{color:#b5b9cc;padding:10px 0 9px;border-bottom:2px solid transparent;font-size:13px}
+.tabbar button.selected{border-bottom-color:var(--violet);color:#f5efff}
+.content{min-height:216px;flex:1;padding:16px 19px;overflow:auto}
+.code{line-height:1.8;font:13px/1.8 var(--mono);margin:0;color:#e2e6f2;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2}
+.ln{display:inline-block;user-select:none;width:25px;color:#808698;font-size:11px}.row{display:grid;grid-template-columns:minmax(85px,1fr) minmax(110px,1.35fr);gap:10px;padding:11px 0;align-items:baseline;border-bottom:1px solid #2e313c;font:12.5px/1.45 var(--mono);overflow-wrap:anywhere}.row:last-child{border-bottom:0}
+.row.head{color:var(--sub);font:12px Arial,sans-serif;padding:0 0 10px}
+.check{display:flex;align-items:flex-start;gap:12px;font-size:13px;padding:9px 0 12px;line-height:1.6}.check svg{margin-top:3px}.check>div{min-width:0;overflow-wrap:anywhere}.check code{font:12.5px var(--mono);color:#d2c4ff}.check small{color:var(--sub);display:block;font-size:12px}
+.hint{font-size:12.5px;margin:16px 0 0;color:var(--sub);line-height:1.6}
+.result{border-top:1px solid var(--rim);padding:13px 19px;display:flex;flex-wrap:wrap;gap:10px;font-size:12.5px;line-height:1.6;align-items:flex-start}
+.result svg{margin-top:2px}.result b{font-weight:600}.result span:last-child{color:var(--sub)}
+.statusbar{border-top:1px solid var(--rim);background:#1f212c;padding:9px 17px;font-size:12px;color:var(--sub);justify-content:space-between;flex-wrap:wrap}
+.term{padding:24px;background:#11131a;flex:1}.term .code{font-size:13.5px;line-height:1.9}.clirow{padding:14px 20px;gap:10px;border-bottom:1px solid var(--rim);flex-wrap:wrap}.clirow .tabbar{padding:0;border:none}
+.explain{display:grid;grid-template-columns:1fr 1fr;gap:36px;padding:25px 3px 27px;font-size:14px;line-height:1.55;color:#555763}.explain b{display:block;font-size:15px;letter-spacing:-.15px;color:#252631;margin-bottom:3px}
+#notes{padding-top:24px;border-top:1px solid #d6d6d5}
+h2{font-size:25px;letter-spacing:-.8px;margin:0 0 12px}details{border-bottom:1px solid #d7d8dc}
+summary{list-style:none;font-size:16px;font-weight:610;letter-spacing:-.2px;cursor:pointer;padding:16px 0;display:flex;align-items:center;gap:14px}summary::-webkit-details-marker{display:none}summary:after{content:'+';margin-left:auto;font:20px var(--mono);color:var(--purple)}details[open] summary:after{content:'−'}summary span{font:13px var(--mono);color:var(--purple)}
+.notesBody{color:#444955;font-size:14px;line-height:1.65;max-width:960px;padding:0 8px 20px 31px}
+.notesBody p{margin:0 0 10px}.notesBody a,footer a{color:#5743aa;text-underline-offset:3px}code{font: .94em var(--mono)}
+.notesBody pre{border-left:3px solid #a693fc;background:#eae9f1;padding:12px 15px;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:0 6px 6px 0;font:13px/1.7 var(--mono);color:#33285c}
+table{border-collapse:collapse;width:100%;text-align:left}th,td{vertical-align:top;font-size:13.5px;padding:9px 10px 9px 0;border-bottom:1px solid #dddee0}th{color:#272c32}tr:last-child td{border:none}td:first-child{font-weight:600}footer{padding-top:21px;font-size:12px;color:#666977}
+@media(max-width:1050px){
+main{padding:0 2.6% 32px}.shell{grid-template-columns:175px minmax(0,1fr)}.side{padding:19px 9px 12px}.tabbar{gap:11px;padding:0 13px}.editorTitle,.content,.result{padding-left:14px;padding-right:14px}.editorTitle{gap:6px}.meta{font-size:11px;gap:7px}.brand small{display:none}.code{font-size:12px}.url{font-size:13px}.clirow{padding:12px 16px}.term{padding:17px}}
+@media(max-width:830px){
+.shell{display:block}.side{flex-direction:row;gap:6px;align-items:center;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--rim);padding:6px 11px}.side button{width:auto;padding:8px;font-size:12px}.side h3,.sideFoot,.folder{display:none}.side .method{min-width:unset;font-size:11px}.seg button{padding:8px 12px}.frame{display:flex;justify-content:space-between;padding:10px 14px}.chrome{display:none}.notesLink{font-size:13px}.mast{gap:8px}.brand{font-size:21px}.brand svg{height:29px;width:29px}.explain{gap:20px}}
+@media(max-width:680px){
+.mast{grid-template-columns:1fr 1fr;gap:13px;padding:15px 0 4px}.seg{grid-column:1/-1;grid-row:2}.seg button{flex:1;padding:9px 4px;justify-content:center;font-size:13px}.demoBar{border:none;gap:9px;padding:10px 1px 14px}.demoBar .note,.demoBar label{display:none}.frame{gap:9px;font-size:11px}.frameTitle{text-align:left}.frame .group{gap:6px}.panels{display:block}.pane+.pane{border-top:1px solid var(--rim);border-left:none}.route{padding:0 12px 15px;gap:7px}.url{gap:8px;font-size:12px;padding:11px 8px;white-space:normal;overflow-wrap:anywhere}.url .method{padding-right:8px;font-size:11px}.crumb{margin:13px}.btn{padding:0 12px;font-size:13px;height:40px}.content{min-height:auto;padding:12px 14px}.side{gap:1px;padding:6px}.side button{gap:4px;padding:6px}.tabbar{gap:15px}.statusbar{padding:10px 12px}.statusbar>div:last-child{display:none}.explain{display:block;padding:20px 4px 10px}.explain>div{margin-bottom:15px}.notesBody{padding:0 2px 15px}.notesBody table,.notesBody thead,.notesBody tbody,.notesBody th,.notesBody td,.notesBody tr{display:block}.notesBody thead{display:none}.notesBody td{padding:4px 0;border:0}.notesBody tr{padding:8px 0;border-bottom:1px solid #ddd}.notesBody tr:last-child{border:0}.term .code{font-size:12px}.clirow{padding:9px 13px}select{padding:7px;font-size:12px}.dotlabel{font-size:12px}#app{border-radius:11px}h2{font-size:22px}.tabbar button{font-size:12px}.editorTitle{min-height:39px;padding-top:11px}}
+</style>
+</head>
+<body>
+<main>
+<header class="mast">
+<div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect x="1" y="1" width="34" height="34" rx="10" fill="#644acb"/><path d="m6 16 23-9-8.7 22-3.6-9.5 7.8-8.2-10.1 6.6Z" fill="#fff"/><path d="m14.4 19.3.2 5.7 3.1-3.4Z" fill="#dbccff"/></svg>Kirim<small>API client design</small></div>
+<nav class="seg" id="modes" aria-label="Preview platform"><button aria-pressed="true" data-mode="desktop"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>Desktop</button><button aria-pressed="false" data-mode="cli"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m4 5 7 7-7 7m9-1h7"/></svg>CLI</button><button aria-pressed="false" data-mode="web"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M2.5 12H21.5M12 2.5C5 9 6 16 12 21.5C18 16 19 9 12 2.5Z"/></svg>Web · Wasm</button></nav>
+<a class="notesLink" href="#notes">Engineering notes ↓</a>
+</header>
+<div class="flex demoBar">
+<div class="group"><span class="dotlabel"><i class="dot" style="color:#6951c8"></i> Offline demo</span><span class="note">· &nbsp; Sample data only. No requests leave this page.</span></div>
+<div class="group"><label for="scenario">Simulated reply</label><select id="scenario" aria-label="Simulated reply"><option value="ok">As expected</option><option value="drift">Wrong field type</option><option value="fail">No response</option></select></div>
+</div>
+<noscript><p>Static preview. Open this file in a browser with JavaScript enabled to switch platforms and responses.</p></noscript>
+<section id="app" aria-label="Product walkthrough"><div class="frame"><div class="chrome"><i></i><i></i><i></i></div><div class="frameTitle">Clubs API &nbsp; / &nbsp; Kirim</div><div class="group"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>Native · Demo</div></div><div class="shell"><div class="side"><h3>Collection</h3><div class="folder"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6a2 2 0 0 1 2-2h6l2 3h8a2 2 0 0 1 2 2v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z"/></svg>Clubs API</div><button data-index="0" aria-pressed="true" class="selected"><span class="method ">GET</span>Get club</button><button data-index="1" aria-pressed="false" class=""><span class="method post">POST</span>Create club</button><button data-index="2" aria-pressed="false" class=""><span class="method ">GET</span>Missing club</button><div class="sideFoot"><div class="file"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M6 8v8M18 8c0 9-12 1-12 8"/></svg>Workspace files</div><span>3 requests · 6 checks</span></div></div><div class="work"><div id="mainBody"><div class="crumb"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6a2 2 0 0 1 2-2h6l2 3h8a2 2 0 0 1 2 2v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z"/></svg>Clubs API<span>/</span><strong>Get club</strong><span>/</span>get-club.toml</div><div class="route"><div class="url"><span class="method ">GET</span><div><span class="violet">{{baseUrl}}</span>/v1/clubs/42</div></div><button class="btn" data-run="1" ><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3"/></svg>Send</button></div><div class="panels"><div class="pane"><div class="editorTitle"><strong>Request</strong></div><div class="tabbar"><button data-left="Checks" aria-pressed="true" class="selected">Checks</button><button data-left="Headers" aria-pressed="false" class="">Headers</button><button data-left="Env" aria-pressed="false" class="">Env</button><button data-left="File" aria-pressed="false" class="">File</button></div><div class="content"><div class="check"><span class="violet"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/></svg></span><div>HTTP status equals <code>200</code></div></div><div class="check"><span class="violet"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/></svg></span><div><code>/memberCount</code> has type <code>number</code></div></div><p class="hint">These checks travel with the request file and run on every platform.</p></div></div><div class="pane"><div class="editorTitle"><strong>Response</strong><div class="meta" aria-live="polite"><span class="pill ">200 OK</span><span>86 ms</span><span>63 B</span></div></div><div class="tabbar"><button data-right="Body" aria-pressed="true" class="selected">Body</button><button data-right="Headers" aria-pressed="false" class="">Headers</button><button data-right="Checks" aria-pressed="false" class="">Checks</button><button data-right="Timing" aria-pressed="false" class="">Timing</button></div><div class="content"><pre class="code"><span class="ln">1</span>{
+<span class="ln">2</span>  <span class="jsonKey">"id"</span>: <span class="jsonNum">42</span>,
+<span class="ln">3</span>  <span class="jsonKey">"name"</span>: <span class="jsonStr">"Robotics Club"</span>,
+<span class="ln">4</span>  <span class="jsonKey">"memberCount"</span>: <span class="jsonNum">18</span>,
+<span class="ln">5</span>  <span class="jsonKey">"active"</span>: <span class="jsonNum">true</span>
+<span class="ln">6</span>}</pre></div><div class="result" aria-live="polite"><b class="good"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg> &nbsp;2 of 2 passed</b><span>Response matches the file.</span></div></div></div></div></div></div><div class="statusbar"><div class="group"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2h8l5 5v15H5V2Zm8 0v6h5M9 12h6M9 16h5"/></svg>requests/get-club.toml</div><div>Native core · libcurl</div></div></section>
+<div class="explain" aria-live="polite" id="explain"><div><b>Desktop · Edit and inspect</b>The native app keeps the request and reply side by side. Open File to inspect the exact definition used in CI.</div><div><b>Try a failing check</b>Choose “Wrong field type” above, then switch to CLI. The response keeps its 200 status, but the check fails and the command returns 1.</div></div>
+<section id="notes">
+<h2>Engineering notes</h2>
+<details open><summary><span>01</span> What the three clients share</summary>
+<div class="notesBody"><p>Version one has a single portable unit of work. A request file declares inputs and checks. Each host turns the file into a request with the same Blood library, executes it locally, then returns response data to that library for evaluation. The walkthrough models this contract with JavaScript fixtures.</p>
+<pre>prepare(request, environment, capabilities) → Plan | Diagnostic
+begin(plan, status, headers)               → Inspection
+feed(inspection, decodedBytes)             → Continue | LimitReached
+finish(inspection, outcome)                → Report</pre>
+<p><strong>Keep the core deterministic.</strong> Hosts own disk access, time, transport, cancellation and secret resolution. Use a run ID to ignore stale responses after cancellation. Model an HTTP reply, transport failure, invalid plan and cancelled run as different outcomes. The report carries the HTTP status separately from the check verdict.</p>
+<table><thead><tr><th>Target</th><th>Proposed interface and transport</th><th>Local state</th></tr></thead><tbody>
+<tr><td>Desktop</td><td>Blood <code>ui</code> with a background worker and a small C interface to libcurl. Start on Apple Silicon macOS.</td><td>Workspace files. Keep history metadata outside Git.</td></tr>
+<tr><td>CLI</td><td>Same native transport, compiled without the GUI. Write reports to stdout and diagnostics to stderr.</td><td>Read files directly. No history or daemon.</td></tr>
+<tr><td>Web</td><td>HTML controls and a TypeScript worker hosting the Blood Wasm module. Use Fetch with cancellation. Ship static assets.</td><td>IndexedDB cache with explicit file import and export.</td></tr>
+</tbody></table></div></details>
+<details><summary><span>02</span> The portable request file</summary>
+<div class="notesBody"><p>Choose a request in the preview to inspect its proposed TOML representation. Use one file per request and version the format independently from the compiler. Keep headers as ordered pairs so repeated names survive parsing. Use JSON Pointer for response fields.</p>
+<pre id="fileExample"># requests/get-club.toml
+version = 1
+name = "Get club"
+method = "GET"
+url = "{{baseUrl}}/v1/clubs/42"
+headers = [["Accept", "application/json"]]
+
+[expect]
+status = 200
+
+[[expect.json]]
+pointer = "/memberCount"
+type = "number"</pre>
+<p>Resolve <code>{{baseUrl}}</code> from a named environment before sending. The demo uses the reserved example domain <code>https://api.example.test</code>. Keep tokens in host memory or an operating system credential store. Saved plans contain references only. Bind secrets to approved origins and never auto-run imported files. Keep response bodies and sensitive values out of history, reports and exports by default.</p>
+<p><strong>CLI exit codes</strong> &nbsp; <code>0</code> all checks pass · <code>1</code> a check fails · <code>2</code> invalid configuration, unsupported capability, incomplete evaluation or transport error. For a suite, return 2 if any run is incomplete, otherwise 1 if any check failed, otherwise 0.</p>
+</div></details>
+<details><summary><span>03</span> Where the browser behaves differently</summary>
+<div class="notesBody"><p>Use a freestanding <code>wasm32-unknown-unknown</code> module. Export synchronous functions with integer status codes and non-overlapping byte buffers. Keep the JavaScript adapter responsible for allocation, freeing, and recreating memory views after memory growth. Batch response chunks and keep body bytes out of JSON messages.</p>
+<p>Validate browser restrictions before sending. Show which requested headers cannot be set. A blocked or failed Fetch can hide the cause, so show a general error and point to browser diagnostics. If a response header is unavailable to the page, mark the check inconclusive. Never silently pass it, invent a timing or forward traffic to a third-party proxy. Offer the request file for a native run.</p>
+<p>Use platform TLS verification on native clients through a maintained libcurl build. Verify certificate chains and hostnames. Defer automatic redirects, retries and cookies in the first release. For browser runs use <code>redirect: "error"</code> and <code>credentials: "omit"</code>. Explicitly entered headers follow browser rules.</p>
+</div></details>
+<details><summary><span>04</span> Limits, tests and release order</summary>
+<div class="notesBody"><p><strong>Proposed limits.</strong> Preview at most 256 KiB of decoded body data. Buffer up to 2 MiB for JSON checks and cap parser depth. Larger replies show a truncation indicator and mark unfinished body checks inconclusive. Abort the stream at the processing limit. Display received text as inert content.</p>
+<p><strong>Milestone 1.</strong> Build a Blood CLI for a single checked GET request, with a mock transport and an HTTPS test against a controlled endpoint. Pin the compiler and packages. Verify cancellation, server errors and TLS failures.</p>
+<p><strong>Milestone 2.</strong> Run the same fixtures through a Wasm worker. Require identical plans and reports for identical observable inputs, excluding timings. Add the native desktop editor after validating this boundary.</p>
+<p><strong>Milestone 3.</strong> Add body editing, environments, a directory runner and machine-readable reports. Test malformed JSON, repeated headers, non-ASCII text, missing variables, oversized replies and browser-only restrictions. Track native cold start, idle memory, graphics memory and compressed web download size on named reference systems.</p>
+<p>Defer accounts, sync, scripting, plugin runtimes, additional protocols and hosted relays until the single-request flow is reliable.</p></div></details>
+<details><summary><span>05</span> Technical references</summary>
+<div class="notesBody"><p>Blood is pre-alpha. Its maintainers report ownership-checker gaps and warn against production use of its TLS. The proposed libcurl integration needs validation. Windows is experimental, and Linux has desktop integration and accessibility gaps.</p>
+<p><a href="https://github.com/anomalyco/blood">Blood project</a> · <a href="https://github.com/anomalyco/blood/blob/dev/docs/guide/ffi.md">C and Wasm interfaces</a> · <a href="https://github.com/anomalyco/blood/blob/dev/pkg/ui/README.md">Desktop UI</a> · <a href="https://github.com/anomalyco/blood/blob/dev/pkg/tls/README.md">TLS status</a> · <a href="https://curl.se/libcurl/c/libcurl-multi.html">libcurl multi</a></p>
+<p><a href="https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch">Fetch</a> · <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS">CORS</a> · <a href="https://developer.mozilla.org/en-US/docs/Web/API/PerformanceResourceTiming">Resource timing</a> · <a href="https://www.rfc-editor.org/rfc/rfc6901">JSON Pointer</a> · <a href="https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html">OWASP logging guidance</a></p></div></details>
+</section>
+<footer class="flex"><span>Kirim is a working name. All timings and responses are simulated.</span><a href="#modes">Back to preview ↑</a></footer>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const paths={
+ desktop:'<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
+ cli:'<path d="m4 5 7 7-7 7m9-1h7"/>',
+ web:'<circle cx="12" cy="12" r="9.5"/><path d="M2.5 12H21.5M12 2.5C5 9 6 16 12 21.5C18 16 19 9 12 2.5Z"/>',
+ folder:'<path d="M2 6a2 2 0 0 1 2-2h6l2 3h8a2 2 0 0 1 2 2v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z"/>',
+ file:'<path d="M6 2h8l5 5v15H5V2Zm8 0v6h5M9 12h6M9 16h5"/>',
+ send:'<path d="m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3"/>',
+ check:'<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+ cross:'<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>',
+ ring:'<circle cx="12" cy="12" r="8"/>',
+ branch:'<circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M6 8v8M18 8c0 9-12 1-12 8"/>',
+ database:'<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/>',
+};
+function icon(id){return '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">'+paths[id]+'</svg>'}
+const hosts={desktop:'Desktop',cli:'CLI',web:'Web · Wasm'};
+const defs=[
+ {name:'Get club',id:'get-club',method:'GET',path:'/v1/clubs/42',status:200,ms:86,field:'memberCount',body:{id:42,name:'Robotics Club',memberCount:18,active:true}},
+ {name:'Create club',id:'create-club',method:'POST',path:'/v1/clubs',status:201,ms:132,field:'id',input:{name:'Chess Alliance'},body:{id:43,name:'Chess Alliance',memberCount:0,active:true}},
+ {name:'Missing club',id:'missing-club',method:'GET',path:'/v1/clubs/999',status:404,ms:51,field:'message',body:{code:'CLUB_NOT_FOUND',message:'No club with this ID'}}
+];
+let mode='desktop',index=0,left='Checks',right='Body',fmt='Summary',busy=false,timer;
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+function file(d){
+ let pairs='[["Accept", "application/json"]'+(d.input?', ["Content-Type", "application/json"]':'')+']';
+ return ['version = 1','name = "'+d.name+'"','method = "'+d.method+'"','url = "{{baseUrl}}'+d.path+'"','headers = '+pairs,...(d.input?["body = '"+JSON.stringify(d.input)+"'"]:[]),'','[expect]','status = '+d.status,'','[[expect.json]]','pointer = "/'+d.field+'"','type = "'+typeof d.body[d.field]+'"'].join('\n')
+}
+function getResult(d){
+ const sc=$('scenario').value;
+ const response={...d.body},k=d.field,expected=typeof response[k];
+ if(sc==='drift') response[k]=expected==='number'?String(response[k]):999;
+ const actual=typeof response[k],fail=sc==='fail',matches=expected===actual;
+ const statusText={200:'OK',201:'Created',404:'Not Found'}[d.status];
+ const checks=[
+ {name:'HTTP status',want:String(d.status),got:String(d.status),pass:true},
+ {name:'/'+k,want:expected,got:actual,pass:matches}
+ ];
+ const bytes=new TextEncoder().encode(JSON.stringify(response)).length;
+ const report={request:d.id,status:fail?null:d.status,outcome:fail?'transport_error':matches?'passed':'failed',checks:fail?[]:checks.map(c=>({field:c.name,expected:c.want,actual:c.got,pass:c.pass})),exit:fail?2:matches?0:1};
+ const err=mode==='web'?'Fetch failed. Check the connection and browser console for CORS details.':'Connection failed before an HTTP response arrived.';
+ return {response,k,expected,actual,fail,matches,statusText,checks,bytes,report,err};
+}
+function code(obj){
+ let t=typeof obj==='string'?obj:JSON.stringify(obj,null,2);
+ return '<pre class="code">'+t.split('\n').map((l,i)=>'<span class="ln">'+(i+1)+'</span>'+esc(l).replace(/"[^"]*"(?=:)|"[^"]*"|\b(?:true|false|null|[0-9]+)\b/g,(m,n,s)=>'<span class="'+(s[n+m.length]===':'?'jsonKey':m.startsWith('"')?'jsonStr':'jsonNum')+'">'+m+'</span>')).join('\n')+'</pre>';
+}
+function tabset(list,sel,side){return '<div class="tabbar">'+list.map(s=>'<button data-'+side+'="'+s+'" aria-pressed="'+(s===sel)+'" class="'+(s===sel?'selected':'')+'">'+s+'</button>').join('')+'</div>'}
+function row(k,v){return '<div class="row"><span class="mute">'+k+'</span><span>'+v+'</span></div>'}
+function hdr(a){return '<div class="row head"><span>Name</span><span>Value</span></div>'+a.map(pair=>row(...pair)).join('')}
+function checks(r,results){
+ return r.checks.map((c,i)=>'<div class="check"><span class="'+(results?(c.pass?'good':'bad'):'violet')+'">'+icon(results?(c.pass?'check':'cross'):'ring')+'</span><div>'+(i?'<code>'+c.name+'</code>':'HTTP status')+(i?' has type ':' equals ')+'<code>'+c.want+'</code>'+(results?'<small>'+(c.pass?'Passed · ':'Failed · ')+'received '+c.got+'</small>':'')+'</div></div>').join('')
+}
+function req(d,r){
+ if(left==='Checks')return checks(r,false)+'<p class="hint">These checks travel with the request file and run on every platform.</p>';
+ if(left==='Body')return code(d.input);
+ if(left==='Headers')return hdr([['Accept','application/json'],...(d.input?[['Content-Type','application/json']]:[])]);
+ if(left==='File')return '<pre class="code">'+esc(file(d))+'</pre>';
+ return row('baseUrl','https://api.example.test')+'<p class="hint">The sample environment supplies the base URL. The request keeps a portable placeholder.</p>';
+}
+function res(d,r){
+ if(busy)return '<p class="hint">Running the local fixture…</p>';
+ if(r.fail)return '<p class="bad">No response available</p><p class="hint">'+r.err+' Checks could not run.</p>';
+ if(right==='Checks')return checks(r,true);
+ if(right==='Headers')return hdr([['Content-Type','application/json'],['Content-Length',r.bytes],['Cache-Control','no-store']]);
+ if(right==='Timing')return mode==='web'?row('Total',d.ms+' ms')+row('DNS / TLS','Unavailable')+'<p class="hint">This sample origin does not expose detailed resource timings.</p>':row('DNS lookup','4 ms')+row('TCP connect','8 ms')+row('TLS handshake','14 ms')+row('Wait for reply',(d.ms-28)+' ms')+row('Receive body','2 ms')+row('Total',d.ms+' ms');
+ return code(r.response);
+}
+function method(d){return '<span class="method '+(d.method==='POST'?'post':'')+'">'+d.method+'</span>'}
+function runButton(){return '<button class="btn" data-run="1" '+(busy?'disabled':'')+'>'+icon(mode==='cli'?'cli':'send')+(busy?'Running…':mode==='cli'?'Run':'Send')+'</button>'}
+function responseSummary(r,d){
+ if(busy)return '<span class="mute">Evaluating…</span>';
+ const title=r.fail?'Checks skipped':r.matches?'2 of 2 passed':'1 of 2 failed';
+ let note=r.fail?'No HTTP status':r.matches?(d.status===404?'404 was expected.':'Response matches the file.'):'/'+r.k+' expected '+r.expected+', received '+r.actual+'.';
+ return '<b class="'+(r.report.exit?'bad':'good')+'">'+icon(r.report.exit?'cross':'check')+' &nbsp;'+title+'</b><span>'+note+'</span>';
+}
+function editor(d,r){
+ const stat=busy?'…':r.fail?'<span class="bad">Transport error</span>':'<span class="pill '+(d.status===404?'bad':'')+'">'+d.status+' '+r.statusText+'</span><span>'+d.ms+' ms</span><span>'+r.bytes+' B</span>';
+ return '<div class="crumb">'+icon('folder')+'Clubs API<span>/</span><strong>'+d.name+'</strong><span>/</span>'+d.id+'.toml</div>'+
+ '<div class="route"><div class="url">'+method(d)+'<div><span class="violet">{{baseUrl}}</span>'+d.path+'</div></div>'+runButton()+'</div>'+
+ '<div class="panels"><div class="pane"><div class="editorTitle"><strong>Request</strong></div>'+
+ tabset(d.input?['Checks','Body','Headers','Env','File']:['Checks','Headers','Env','File'],left,'left')+'<div class="content">'+req(d,r)+'</div></div>'+
+ '<div class="pane"><div class="editorTitle"><strong>Response</strong><div class="meta" aria-live="polite">'+stat+'</div></div>'+
+ (!busy&&r.fail?'':tabset(['Body','Headers','Checks','Timing'],right,'right'))+'<div class="content">'+res(d,r)+'</div><div class="result" aria-live="polite">'+responseSummary(r,d)+'</div></div></div>';
+}
+function cli(d,r){
+ const cmd='kirim run requests/'+d.id+'.toml --env demo'+(fmt==='JSON'?' --format json':'');
+ let output='<span class="violet">$</span> '+cmd+'\n\n';
+ if(busy)output+='<span class="mute">Running the local fixture…</span>';
+ else if(fmt==='JSON')output+=esc(JSON.stringify(r.report,null,2));
+ else{
+ output+=method(d)+' https://api.example.test'+d.path+'\n';
+ if(r.fail)output+='<span class="bad">ERROR</span>  '+r.err+'\n\n<span class="mute">No checks ran.</span>';
+ else output+='<span class="mute">HTTP '+d.status+' '+r.statusText+'   '+d.ms+' ms   '+r.bytes+' B</span>\n\n'+r.checks.map(c=>(c.pass?'<span class="good">PASS</span>':'<span class="bad">FAIL</span>')+'   '+c.name+'   expected '+c.want+'   received '+c.got).join('\n')+'\n\n'+(r.matches?'2 passed':'1 passed · 1 failed');
+ output+='\n\n<span class="mute">$ echo $?</span>\n<span class="'+(r.report.exit?'bad':'good')+'">'+r.report.exit+'</span>';
+ }
+ return '<div class="flex clirow">'+tabset(['Summary','JSON','File'],fmt,'fmt')+runButton()+'</div><div class="term"><pre class="code" aria-live="polite">'+(fmt==='File'?esc(file(d)):output)+'</pre></div>';
+}
+function paint(){
+ const d=defs[index],r=getResult(d);if(!d.input&&left==='Body')left='Checks';
+ $('modes').innerHTML=Object.keys(hosts).map(k=>'<button aria-pressed="'+(mode===k)+'" data-mode="'+k+'">'+icon(k)+hosts[k]+'</button>').join('');
+ let title={desktop:'Clubs API &nbsp; / &nbsp; Kirim',web:'kirim.example.test &nbsp; / &nbsp; Clubs API',cli:'Terminal &nbsp; / &nbsp; clubs-api'}[mode];
+ const rail=defs.map((v,i)=>'<button data-index="'+i+'" aria-pressed="'+(index===i)+'" class="'+(index===i?'selected':'')+'">'+method(v)+v.name+'</button>').join('');
+ const leftFoot=mode==='web'?'IndexedDB · demo':mode==='desktop'?'Workspace files':'Local files';
+ const header='<div class="frame"><div class="chrome"><i></i><i></i><i></i></div><div class="frameTitle">'+title+'</div><div class="group">'+icon(mode)+(mode==='web'?'Fetch':mode==='desktop'?'Native':'CLI')+' · Demo</div></div>';
+ $('app').innerHTML=header+'<div class="shell"><div class="side"><h3>'+(mode==='cli'?'Sample commands':'Collection')+'</h3><div class="folder">'+icon('folder')+'Clubs API</div>'+rail+'<div class="sideFoot"><div class="file">'+icon(mode==='web'?'database':'branch')+leftFoot+'</div><span>3 requests · 6 checks</span></div></div><div class="work"><div id="mainBody">'+(mode==='cli'?cli(d,r):editor(d,r))+'</div></div></div>'+
+ '<div class="statusbar"><div class="group">'+icon('file')+'requests/'+d.id+'.toml</div><div>'+(mode==='web'?'Wasm core · Browser transport':mode==='cli'?'Native core · No GUI':'Native core · libcurl')+'</div></div>';
+ const desc={
+ desktop:['Desktop · Edit and inspect','The native app keeps the request and reply side by side. Open File to inspect the exact definition used in CI.'],
+ web:['Web · Open a shared file','The browser hosts the Blood engine in a worker. Fetch handles the network. Open Timing to see how a browser can limit visibility.'],
+ cli:['CLI · Run it in CI','The command reads the same request file. Switch to JSON to inspect the machine-readable report or File to review the contract.']
+ }[mode];
+ const next=r.fail?['No response is a separate outcome',r.err+' The CLI returns 2 because it could not evaluate the checks.']:!r.matches?['A value changed type','The HTTP status passes, but /'+r.k+' changed from '+r.expected+' to '+r.actual+'. Every client reports a failed check. The CLI returns 1.']:d.status===404?['An expected 404 can pass','This test asks for an absent record. Both the 404 status and the message type match, so the CLI returns 0.']:['Try a failing check','Choose “Wrong field type” above, then switch to CLI. The response keeps its '+d.status+' status, but the check fails and the command returns 1.'];
+ $('explain').innerHTML='<div><b>'+desc[0]+'</b>'+desc[1]+'</div><div><b>'+next[0]+'</b>'+next[1]+'</div>';
+ $('fileExample').textContent='# requests/'+d.id+'.toml\n'+file(d);
+}
+function reset(){clearTimeout(timer);busy=false}
+function play(){reset();if(fmt==='File')fmt='Summary';busy=true;paint();timer=setTimeout(()=>{busy=false;paint();document.querySelector('[data-run]').focus({preventScroll:true})},360)}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b)return;
+ const a=b.dataset;
+ if(a.run){play();return}
+ reset();
+ if(a.mode)mode=a.mode;
+ if(a.index!==undefined){index=Number(a.index);left='Checks';right='Body'}
+ if(a.left)left=a.left;if(a.right)right=a.right;if(a.fmt)fmt=a.fmt;
+ const key=Object.keys(a)[0];paint();
+ const next=document.querySelector('[data-'+key+'="'+a[key]+'"]');if(next)next.focus({preventScroll:true});
+});
+$('scenario').onchange=()=>{reset();right='Body';paint()};
+paint();
+</script>
+</body>
+</html>
