@@ -113,7 +113,12 @@ baseUrl = "http://127.0.0.1:18231"
   encoded including unreserved, form + for space, JSON escapes
   incl. \uXXXX) and matched byte-wise against the secret, then the
   original span is redacted in every report field and transport
-  diagnostic (Sol R7/R8). Expansion errors are typed by kind, so a
+  diagnostic (Sol R7/R8). Report URLs are additionally redacted
+  structurally: query values, fragment, and userinfo password are
+  always replaced with `***` (query keys preserved), auth or not,
+  so a secret double-encoded inside a nested `return_to` callback
+  URL is unrecoverable at any encoding depth; transport errors
+  never echo the raw URL (Sol R9). Expansion errors are typed by kind, so a
   missing variable named `too large` is reported as missing, not
   as a byte-limit failure (Sol R8). Report semantics: `truncated` means stored `checks[]`
   omits diagnostics (cap 100) and totals may still be exact;
@@ -132,7 +137,7 @@ baseUrl = "http://127.0.0.1:18231"
 
 ## Acceptance (slice 0, measured 2026-12-27)
 
-`blood test`: 71/71 golden + regression fixtures pass (status/type
+`blood test`: 73/73 golden + regression fixtures pass (status/type
 checks, nested + array pointers, contract identical/reordered/
 value-change/added/missing/type-change/null/nested/array/empty,
 invalid JSON and baseline, expansion, secret scrub, plus Sol R1
@@ -155,11 +160,14 @@ escaped secret scrubbing (property-tested with generated
 reserved-char secrets), nested alias-chain expansion budget
 (property-tested result never exceeds byte budget), plus Sol R8
 regressions: mixed-case/unreserved percent-encoded secret scrubbed
-(property-tested generated encodings), typed expansion-error kind).
+(property-tested generated encodings), typed expansion-error kind,
+plus Sol R9 regressions: query/fragment/userinfo structural
+redaction, nested-encoding scrub (property-tested generated
+nesting depth)).
 
-`python3 smoke.py` against the loopback fixture server: **83/83 pass**
+`python3 smoke.py` against the loopback fixture server: **88/88 pass**
 (16 slice-0 acceptance + 20 Sol R1 + 6 Sol R2 + 8 Sol R3 + 5 Sol R4 + 6 Sol R5
-+ 10 Sol R6 + 7 Sol R7 + 5 Sol R8 regression cases; 100k-key duplicate scan 0.08s, was ~21s quadratic;
++ 10 Sol R6 + 7 Sol R7 + 5 Sol R8 + 5 Sol R9 regression cases; 100k-key duplicate scan 0.08s, was ~21s quadratic;
 duplicate/deep/oversize baselines rejected pre-transport with zero
 requests sent; wide identical baseline compare 20k keys median
 0.034s / 50k keys 0.067s end-to-end, was 7.0s / >25s quadratic)

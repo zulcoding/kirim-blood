@@ -732,6 +732,56 @@ def main():
             results.append(("undefined too-large var named header", 2, code, ok))
             print(f"{'PASS' if ok else 'FAIL'}  undefined too-large var named header: exit {code}")
 
+            # R9 P1 double-encoded bearer via nested return_to URL:
+            # one-layer decode leaks. Structural fix: query values
+            # always redacted in reports (keys preserved), transport
+            # errors never echo raw URL.
+            r9_secret = "tok+en/with=chars%space"
+            r9_inner = "https://cb.example/done?token=" + _up.quote(r9_secret, safe="")
+            r9_double = _up.quote(r9_inner, safe="")
+            r9_triple = _up.quote(r9_double, safe="")
+            r9_forms = [r9_secret, _up.quote(r9_secret, safe=""), r9_double, r9_triple]
+            for fmt in ("text", "json"):
+                code, out, err = run(["run", raw_req(
+                    "r9nested", 'version = 1\nname = "r9nested"\nmethod = "GET"\n'
+                                f'url = "{{{{baseUrl}}}}/v1/clubs/42?return_to={r9_double}&page=2"\n\n'
+                                '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                    "--env", "demo", "--format", fmt], {"KIRIM_API_TOKEN": r9_secret})
+                ok = code in (0, 1) and all(f not in out + err for f in r9_forms) \
+                    and "return_to=***" in out and "page=***" in out
+                if fmt == "json":
+                    try:
+                        ok = ok and all(secret_absent(json.loads(out), f, out, err) for f in r9_forms)
+                    except Exception:
+                        ok = False
+                results.append((f"double-encoded nested bearer query redacted {fmt}", code, code, ok))
+                print(f"{'PASS' if ok else 'FAIL'}  double-encoded nested bearer query redacted {fmt}: exit {code}")
+            code, out, err = run(["run", raw_req(
+                "r9triple", 'version = 1\nname = "r9triple"\nmethod = "GET"\n'
+                            f'url = "{{{{baseUrl}}}}/v1/clubs/42?return_to={r9_triple}"\n\n'
+                            '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                "--env", "demo", "--format", "json"], {"KIRIM_API_TOKEN": r9_secret})
+            ok = code in (0, 1) and all(f not in out + err for f in r9_forms) and "return_to=***" in out
+            results.append(("triple-encoded nested bearer query redacted json", code, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  triple-encoded nested bearer query redacted json: exit {code}")
+            code, out, err = run(["run", raw_req(
+                "r9trans", 'version = 1\nname = "r9trans"\nmethod = "GET"\n'
+                           f'url = "http://127.0.0.1:18239/v1?return_to={r9_double}"\n\n'
+                           '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                "--format", "json"], {"KIRIM_API_TOKEN": r9_secret})
+            ok = code == 2 and "transport error" in out \
+                and all(f not in out + err for f in r9_forms) and "return_to=***" in out
+            results.append(("double-encoded nested bearer transport diag", 2, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  double-encoded nested bearer transport diag: exit {code}")
+            # Query values redacted always, even without auth.
+            code, out, err = run(["run", raw_req(
+                "r9plain", 'version = 1\nname = "r9plain"\nmethod = "GET"\n'
+                           'url = "{{baseUrl}}/v1/clubs/42?api_key=hunter2value&page=2"\n\n[expect]\nstatus = 200\n'),
+                "--env", "demo", "--format", "json"])
+            ok = code in (0, 1) and "hunter2value" not in out + err and "api_key=***" in out
+            results.append(("query values redacted without auth", code, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  query values redacted without auth: exit {code}")
+
             # deterministic JSON report: 10 identical repeats
             outs = set()
             codes = set()

@@ -304,11 +304,43 @@ fn match_from(text: str, start: u64, secret: str, k0: u64, work0: u64) -> MatchR
         }
         let b = text.byte(j)
         let s = secret.byte(k)
+        // Nested percent-encoding (Sol R9 P1): each extra layer
+        // turns % into %25, so a byte encoded n times appears as
+        // % + ("25" repeated n-1) + two hex digits (%2B, %252B,
+        // %25252B, ...). Match up to 8 layers; query values are
+        // additionally redacted structurally in redact_url
+        // regardless of depth.
+        if b == 37 && j + 2 < text.len() && text.byte(j + 1) == 50 && text.byte(j + 2) == 53 {
+            // Ambiguous: "25" may be another layer or the hex pair
+            // for a % secret byte (%2525). Try every layer count,
+            // backtracking on the rest of the secret.
+            let p = j + 3
+            let layers: u64 = 1
+            while layers <= 8 && p + 1 < text.len() {
+                let nhi = hex_val(text.byte(p))
+                let nlo = hex_val(text.byte(p + 1))
+                if nhi < 16 && nlo < 16 && (nhi * 16 + nlo == s.to_u64() || (nhi * 16 + nlo == 43 && s == 32)) {
+                    let branch = match_from(text, p + 2, secret, k + 1, work)
+                    work = branch.work
+                    if branch.found || branch.exhausted {
+                        return branch
+                    }
+                }
+                if text.byte(p) == 50 && text.byte(p + 1) == 53 {
+                    p += 2
+                    layers += 1
+                } else {
+                    break
+                }
+            }
+        }
         // Percent-encoded byte, any hex case, any byte encoded.
+        // Encoded form-plus (%2B) also matches a space secret byte:
+        // inner form encoding then outer percent-encoding.
         if b == 37 && j + 2 < text.len() {
             let hi = hex_val(text.byte(j + 1))
             let lo = hex_val(text.byte(j + 2))
-            if hi < 16 && lo < 16 && hi * 16 + lo == s.to_u64() {
+            if hi < 16 && lo < 16 && (hi * 16 + lo == s.to_u64() || (hi * 16 + lo == 43 && s == 32)) {
                 if s == 37 {
                     // Ambiguous: literal % also matches. Try the
                     // decoded branch; fall back to literal.
@@ -386,6 +418,109 @@ fn scrub(text: str, secret: str) -> str {
         }
     }
     out
+}
+
+// Structural URL redaction for reports (Sol R9 P1): query values,
+// fragment, and userinfo password are ALWAYS redacted, auth or not,
+// at any encoding depth — a bearer double-encoded inside a nested
+// return_to callback URL is unrecoverable because the whole value
+// is gone, not pattern-matched. Query keys are preserved. scrub()
+// still runs afterwards as defense in depth for path/key/name.
+fn find_sub(s: str, needle: str) -> u64 {
+    if needle.len() == 0 || needle.len() > s.len() {
+        return s.len()
+    }
+    let i: u64 = 0
+    while i + needle.len() <= s.len() {
+        let m: u64 = 0
+        while m < needle.len() && s.byte(i + m) == needle.byte(m) {
+            m += 1
+        }
+        if m == needle.len() {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+fn redact_url(url: str) -> str {
+    // Fragment: redact whole fragment (may carry tokens).
+    let main_part = url.clone()
+    let frag = ""
+    let i: u64 = 0
+    while i < url.len() {
+        if url.byte(i) == 35 {
+            main_part = url[0..i].clone()
+            frag = "#***"
+            break
+        }
+        i += 1
+    }
+    // Userinfo password: scheme://user:pass@host
+    let auth_end = main_part.len()
+    let scheme = find_sub(main_part, "://")
+    if scheme < main_part.len() {
+        let a = scheme + 3
+        while a < main_part.len() {
+            let c = main_part.byte(a)
+            if c == 47 || c == 63 {
+                break
+            }
+            a += 1
+        }
+        auth_end = a
+        // Last @ in authority separates userinfo.
+        let at = main_part.len()
+        let m = scheme + 3
+        while m < auth_end {
+            if main_part.byte(m) == 64 {
+                at = m
+            }
+            m += 1
+        }
+        if at < main_part.len() {
+            let colon = main_part.len()
+            let n = scheme + 3
+            while n < at {
+                if main_part.byte(n) == 58 {
+                    colon = n
+                    break
+                }
+                n += 1
+            }
+            if colon < main_part.len() {
+                main_part = "${main_part[0..colon + 1]}***${main_part[at..main_part.len()]}"
+            }
+        }
+    }
+    // Query: preserve keys and separators, redact every value.
+    let q = find_sub(main_part, "?")
+    if q >= main_part.len() {
+        return "$main_part$frag"
+    }
+    let out = "${main_part[0..q + 1]}"
+    let seg_start = q + 1
+    let j = q + 1
+    while j <= main_part.len() {
+        if j == main_part.len() || main_part.byte(j) == 38 || main_part.byte(j) == 59 {
+            if j > seg_start {
+                let seg = main_part[seg_start..j].clone()
+                let eq = find_sub(seg, "=")
+                if eq < seg.len() {
+                    out.push("${seg[0..eq + 1]}***")
+                } else {
+                    out.push("***")
+                }
+            }
+            if j < main_part.len() {
+                out.push(main_part[j..j + 1].clone())
+            }
+            seg_start = j + 1
+        }
+        j += 1
+    }
+    "$out$frag"
 }
 
 // Byte-capped, UTF-8-boundary-safe truncation for stored diagnostics
@@ -1197,7 +1332,7 @@ struct ReportJson {
 // cannot corrupt JSON numbers/structure. Report strings are also
 // length-capped after scrubbing so report size stays bounded.
 fn report_text(name: str, method: str, url: str, status: u64, v: Verdict, ms: u64, secret: str) -> str {
-    let out = "Kirim · ${truncate_str(scrub(name, secret), MAX_DIAG_FIELD)}\n${truncate_str(scrub(method, secret), 64)} ${truncate_str(scrub(url, secret), MAX_POINTER)}\n"
+    let out = "Kirim · ${truncate_str(scrub(name, secret), MAX_DIAG_FIELD)}\n${truncate_str(scrub(method, secret), 64)} ${truncate_str(scrub(redact_url(url), secret), MAX_POINTER)}\n"
     if status > 0 {
         out.push("HTTP ${std.text.show(status)} · ${std.text.show(ms)} ms\n\n")
     }
@@ -1234,7 +1369,7 @@ fn report_json(name: str, method: str, url: str, status: u64, v: Verdict, secret
     let report = ReportJson {
         name: truncate_str(scrub(name, secret), MAX_DIAG_FIELD),
         method: truncate_str(scrub(method, secret), 64),
-        url: truncate_str(scrub(url, secret), MAX_POINTER),
+        url: truncate_str(scrub(redact_url(url), secret), MAX_POINTER),
         status: status,
         verdict: if v.code == 0 { "pass" } else if v.code == 1 { "fail" } else { "error" },
         exit_code: v.code.to_u64(),
@@ -1663,7 +1798,7 @@ fn run_cli(args: Vec<str>) -> u8
         if over_limit {
             return fail2(format, name, method_name, url.clone(), "response body exceeds processing limit ${std.text.show(LIMIT)}", secret)?
         }
-        return fail2(format, name, method_name, url.clone(), "transport error: ${e.describe()}", secret)?
+        return fail2(format, name, method_name, url.clone(), "transport error", secret)?
     } }
     let ms = (std.perf.now_ns() - started) / 1000000
     // Decode the body only when a body check needs it: a status-only
@@ -2478,4 +2613,68 @@ test "r8: expansion error kind not misclassified by variable name" {
     assert str_contains(big.error.clone(), "too large")
     let hdr_big = expand_headers(["h"], ["{{v}}"], ["v"], [repeat_str("x", MAX_EXPANDED_HEADERS + 1)])
     assert str_contains(hdr_big.error.clone(), "cumulative")
+}
+
+test "r9: query values fragment userinfo always redacted keys preserved" {
+    assert redact_url("http://x/v1/clubs/42") == "http://x/v1/clubs/42"
+    assert redact_url("http://x/v1?page=2&api_key=hunter2") == "http://x/v1?page=***&api_key=***"
+    assert redact_url("http://x/v1?return_to=https%3A%2F%2Fcb%2Fdone%3Ftoken%3Dabc&page=2") == "http://x/v1?return_to=***&page=***"
+    assert redact_url("http://x/v1?bare&k=v;z=1") == "http://x/v1?***&k=***;z=***"
+    assert redact_url("http://x/v1?k=") == "http://x/v1?k=***"
+    assert redact_url("http://x/v1?") == "http://x/v1?"
+    assert redact_url("http://x/v1#access_token=abc") == "http://x/v1#***"
+    assert redact_url("http://x/v1?k=v#frag") == "http://x/v1?k=***#***"
+    assert redact_url("https://user:p%40ss@x/v1?k=v") == "https://user:***@x/v1?k=***"
+    assert redact_url("https://user@x/v1") == "https://user@x/v1"
+    assert redact_url("https://x:8443/v1?k=v") == "https://x:8443/v1?k=***"
+    // Report fields: double/triple-encoded nested bearer unrecoverable.
+    let secret = "tok+en/with=chars%space"
+    let dbl = "https%3A%2F%2Fcb.example%2Fdone%3Ftoken%3Dtok%252Ben%252Fwith%253Dchars%2525space"
+    let tpl = "https%253A%252F%252Fcb.example%252Fdone%253Ftoken%253Dtok%25252Ben%25252Fwith%25253Dchars%252525space"
+    let url = "http://x/v1?return_to=$dbl&page=2"
+    let v = mk_verdict(2, [], "transport error", secret.clone())
+    let out = report_json("r9", "GET", url.clone(), 0, v, secret.clone())
+    assert json_valid(out.clone())
+    assert str_contains(out.clone(), "return_to=***")
+    assert str_contains(out.clone(), "page=***")
+    assert !str_contains(out.clone(), dbl.clone())
+    assert !str_contains(out.clone(), "tok%252Ben")
+    let text = report_text("r9", "GET", "http://x/v1?return_to=$tpl", 0, v, 0, secret.clone())
+    assert str_contains(text.clone(), "return_to=***")
+    assert !str_contains(text.clone(), tpl.clone())
+    // Nested encoding in path/name/check fields: scrub matcher depth.
+    assert scrub("x tok%252Ben%252Fwith%253Dchars%2525space y", secret.clone()) == "x *** y"
+    assert scrub("x tok%25252Ben%25252Fwith%25253Dchars%252525space y", secret.clone()) == "x *** y"
+    // Inner form + outer percent: space as + then %2B.
+    let secret2 = "a b+c"
+    assert scrub("x a%2Bb%252Bc y", secret2.clone()) == "x *** y"
+}
+
+test "prop r9: nested-encoded secret in query never recoverable" (seed: u64, mut t: std.Tape) {
+    let core = t.pick(1000000000)
+    let secret = "s${std.text.show(core)}+/=%&?#~"
+    let layers = 1 + t.pick(5)
+    // Percent-encode every byte, then re-encode % as %25 per extra layer.
+    let enc = ""
+    let i: u64 = 0
+    while i < secret.len() {
+        let b = secret.byte(i)
+        let pad = "%"
+        let l: u64 = 1
+        while l < layers {
+            pad.push("25")
+            l += 1
+        }
+        enc.push("$pad${hex_char((b / 16).to_u64(), true)}${hex_char((b % 16).to_u64(), false)}")
+        i += 1
+    }
+    let url = "http://x/v1?return_to=$enc&page=2"
+    let v = mk_verdict(0, [], "", secret.clone())
+    let out = report_json("r9p", "GET", url.clone(), 200, v, secret.clone())
+    assert str_contains(out.clone(), "return_to=***")
+    assert str_contains(out.clone(), "page=***")
+    assert !str_contains(out.clone(), enc.clone())
+    assert !str_contains(out.clone(), secret.clone())
+    // Path form also scrubbed by nested matcher.
+    assert scrub("http://x/$enc/end", secret.clone()) == "http://x/***/end"
 }
