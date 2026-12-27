@@ -678,6 +678,60 @@ def main():
             results.append(("nested url/body chain zero requests sent", 0, after - before, ok))
             print(f"{'PASS' if ok else 'FAIL'}  nested url/body chain zero requests sent: hits {before}->{after}")
 
+            # R8 P1 mixed-case hex + one unreserved char encoded:
+            # variant enumeration leaks; decoded-span redaction must
+            # catch every encoding in text/JSON/url/transport error.
+            r8_secret = "tok+en/with=chars and%space"
+            r8_mixed = "tok%2Ben%2fwith%3Dchars%20and%25space"
+            r8_one = "%74ok%2Ben%2Fwith%3Dchars%20and%25space"
+            for fmt in ("text", "json"):
+                code, out, err = run(["run", raw_req(
+                    "r8enc", 'version = 1\nname = "r8enc"\nmethod = "GET"\n'
+                             f'url = "{{{{baseUrl}}}}/v1/clubs/42?token={r8_mixed}&t2={r8_one}"\n\n'
+                             '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                    "--env", "demo", "--format", fmt], {"KIRIM_API_TOKEN": r8_secret})
+                ok = code in (1, 2) and all(f not in out + err for f in (r8_secret, r8_mixed, r8_one))
+                if fmt == "json":
+                    try:
+                        ok = ok and all(secret_absent(json.loads(out), f, out, err)
+                                        for f in (r8_secret, r8_mixed, r8_one))
+                    except Exception:
+                        ok = False
+                results.append((f"mixed-case encoded bearer scrubbed {fmt}", code, code, ok))
+                print(f"{'PASS' if ok else 'FAIL'}  mixed-case encoded bearer scrubbed {fmt}: exit {code}")
+            # transport path needs a header-valid secret (no space)
+            r8_tsecret = "tok+en/with=chars%space"
+            r8_tmixed = "tok%2Ben%2fwith%3Dchars%25space"
+            r8_tone = "%74ok%2Ben%2Fwith%3Dchars%25space"
+            code, out, err = run(["run", raw_req(
+                "r8trans", 'version = 1\nname = "r8trans"\nmethod = "GET"\n'
+                           f'url = "http://127.0.0.1:18239/v1?token={r8_tmixed}&t2={r8_tone}"\n\n'
+                           '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n\n[expect]\nstatus = 200\n'),
+                "--format", "json"], {"KIRIM_API_TOKEN": r8_tsecret})
+            ok = code == 2 and "transport error" in out and all(
+                f not in out + err for f in (r8_tsecret, r8_tmixed, r8_tone))
+            results.append(("mixed-case encoded bearer scrubbed transport diag", 2, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  mixed-case encoded bearer scrubbed transport diag: exit {code}")
+
+            # R8 P3 undefined {{too large}} must name the missing
+            # variable, not blame the byte limit (url + header paths).
+            code, out, err = run(["run", raw_req(
+                "r8var", 'version = 1\nname = "r8var"\nmethod = "GET"\n'
+                         'url = "{{baseUrl}}/{{too large}}"\n\n[expect]\nstatus = 200\n'),
+                "--env", "demo"])
+            ok = code == 2 and "missing required variable: too large" in out \
+                and "exceeds limit" not in out
+            results.append(("undefined too-large var named url", 2, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  undefined too-large var named url: exit {code}")
+            code, out, err = run(["run", raw_req(
+                "r8varh", 'version = 1\nname = "r8varh"\nmethod = "GET"\n'
+                          'url = "{{baseUrl}}/v1/clubs/42"\n\n[headers]\nh = "{{too large}}"\n\n[expect]\nstatus = 200\n'),
+                "--env", "demo"])
+            ok = code == 2 and "missing required variable: too large" in out \
+                and "cumulative" not in out
+            results.append(("undefined too-large var named header", 2, code, ok))
+            print(f"{'PASS' if ok else 'FAIL'}  undefined too-large var named header: exit {code}")
+
             # deterministic JSON report: 10 identical repeats
             outs = set()
             codes = set()

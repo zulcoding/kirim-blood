@@ -112,6 +112,10 @@ struct Acc {
 
 struct ExpandResult {
     ok: bool,
+    // 0 ok, 1 byte/work limit, 2 other (missing/cycle/unclosed).
+    // Callers branch on kind, never on error text: a variable
+    // literally named "too large" must not blame the limit (Sol R8).
+    kind: u64,
     value: str,
     error: str,
     budget: u64,
@@ -129,14 +133,19 @@ fn fail_result(name: str, expected: str, actual: str) -> CheckResult {
 
 // Encoded forms of the secret are as sensitive as the literal: a
 // bearer containing +/= hidden literally but printed percent-encoded
-// in a query string is fully reversible (Sol R7 P1). Scrub every
-// encoding this program can surface: percent-encoding (upper/lower
-// hex, reserved-only and encode-every-byte), form encoding (space as
-// +, upper/lower), space-as-plus literal, and JSON string escapes
-// (quote/backslash/control, with and without \/ and \uXXXX for
-// non-ASCII). Base64 is never generated or echoed by Kirim, so no
-// base64 variant exists to scrub. Longest variants first so a short
-// variant cannot partially match inside a longer encoded form.
+// in a query string is fully reversible (Sol R7 P1). Enumerating
+// encoding variants is insufficient: mixed-case hex (%2B with %2f)
+// or encoding one unreserved character bypasses any fixed variant
+// list (Sol R8 P1). Instead scan the text, decode candidate spans
+// (percent-encoding any hex case, any subset of bytes encoded
+// including unreserved, form + for space, JSON escapes incl.
+// \uXXXX and surrogate pairs, literal), match the decoded bytes
+// against the secret, and redact the original span. Ambiguous
+// units (%25 vs literal %, \\ vs literal \) backtrack. Work is
+// budgeted; on exhaustion the whole field is redacted rather than
+// risk leaking. Base64 is never generated or echoed by Kirim.
+const MAX_SCRUB_WORK: u64 = 8000000
+
 fn hex_char(n: u64, upper: bool) -> str {
     let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
     digits[n..n + 1].clone()
@@ -146,98 +155,235 @@ fn is_unreserved(b: u8) -> bool {
     (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
 }
 
-fn percent_encode(s: str, upper: bool, form: bool, encode_all: bool) -> str {
-    let out = ""
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if form && b == 32 {
-            out.push("+")
-        } else if !encode_all && is_unreserved(b) {
-            out.push(s[i..i + 1].clone())
-        } else {
-            out.push("%${hex_char((b / 16).to_u64(), upper)}${hex_char((b % 16).to_u64(), upper)}")
-        }
-        i += 1
+fn hex_val(b: u8) -> u64 {
+    if b >= 48 && b <= 57 {
+        (b - 48).to_u64()
+    } else if b >= 65 && b <= 70 {
+        (b - 55).to_u64()
+    } else if b >= 97 && b <= 102 {
+        (b - 87).to_u64()
+    } else {
+        16
     }
-    out
 }
 
-fn json_escape(s: str, slash: bool, unicode: bool, upper: bool) -> str {
-    let out = ""
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i).to_u64()
-        // UTF-8 decode one codepoint (secret is valid UTF-8 str).
-        let width: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
-        let c: u64 = if width == 1 {
-            b
-        } else if width == 2 {
-            (b % 32) * 64 + (s.byte(i + 1).to_u64() % 64)
-        } else if width == 3 {
-            (b % 16) * 4096 + (s.byte(i + 1).to_u64() % 64) * 64 + (s.byte(i + 2).to_u64() % 64)
-        } else {
-            (b % 8) * 262144 + (s.byte(i + 1).to_u64() % 64) * 4096 + (s.byte(i + 2).to_u64() % 64) * 64 + (s.byte(i + 3).to_u64() % 64)
-        }
-        if c == 34 {
-            out.push("\\\"")
-        } else if c == 92 {
-            out.push("\\\\")
-        } else if slash && c == 47 {
-            out.push("\\/")
-        } else if c == 10 {
-            out.push("\\n")
-        } else if c == 13 {
-            out.push("\\r")
-        } else if c == 9 {
-            out.push("\\t")
-        } else if c < 32 {
-            out.push("\\u00${hex_char(c / 16, upper)}${hex_char(c % 16, upper)}")
-        } else if unicode && c > 127 && c <= 65535 {
-            out.push("\\u${hex_char((c / 4096) % 16, upper)}${hex_char((c / 256) % 16, upper)}${hex_char((c / 16) % 16, upper)}${hex_char(c % 16, upper)}")
-        } else if unicode && c > 65535 {
-            let hi = 55296 + (c - 65536) / 1024
-            let lo = 56320 + (c - 65536) % 1024
-            out.push("\\u${hex_char((hi / 4096) % 16, upper)}${hex_char((hi / 256) % 16, upper)}${hex_char((hi / 16) % 16, upper)}${hex_char(hi % 16, upper)}\\u${hex_char((lo / 4096) % 16, upper)}${hex_char((lo / 256) % 16, upper)}${hex_char((lo / 16) % 16, upper)}${hex_char(lo % 16, upper)}")
-        } else {
-            out.push(s[i..i + width].clone())
-        }
-        i += width
+struct MatchResult {
+    found: bool,
+    end: u64,
+    work: u64,
+    exhausted: bool,
+}
+
+// UTF-8 width of the codepoint starting with byte b (valid str).
+fn utf8_width(b: u8) -> u64 {
+    if b < 128 {
+        1
+    } else if b < 224 {
+        2
+    } else if b < 240 {
+        3
+    } else {
+        4
     }
-    out
+}
+
+// If text[j..] is a JSON escape decoding to secret[k..k+n], return
+// (advance, n) packed as advance * 8 + n; else 0. Handles \" \\ \/
+// \b \f \n \r \t and \uXXXX (incl. surrogate pairs).
+fn json_escape_match(text: str, j: u64, secret: str, k: u64) -> u64 {
+    if j + 1 >= text.len() || text.byte(j) != 92 {
+        return 0
+    }
+    let e = text.byte(j + 1)
+    let simple: u64 = if e == 34 {
+        34
+    } else if e == 92 {
+        92
+    } else if e == 47 {
+        47
+    } else if e == 98 {
+        8
+    } else if e == 102 {
+        12
+    } else if e == 110 {
+        10
+    } else if e == 114 {
+        13
+    } else if e == 116 {
+        9
+    } else {
+        256
+    }
+    if simple < 256 {
+        if secret.byte(k).to_u64() == simple {
+            return 2 * 8 + 1
+        }
+        return 0
+    }
+    if e != 117 || j + 5 >= text.len() {
+        return 0
+    }
+    let c: u64 = 0
+    let d: u64 = 0
+    while d < 4 {
+        let hv = hex_val(text.byte(j + 2 + d))
+        if hv >= 16 {
+            return 0
+        }
+        c = c * 16 + hv
+        d += 1
+    }
+    let advance: u64 = 6
+    if c >= 55296 && c <= 56319 {
+        // High surrogate: needs a following \uDC00-\uDFFF.
+        if j + 11 >= text.len() || text.byte(j + 6) != 92 || text.byte(j + 7) != 117 {
+            return 0
+        }
+        let lo: u64 = 0
+        let d2: u64 = 0
+        while d2 < 4 {
+            let hv2 = hex_val(text.byte(j + 8 + d2))
+            if hv2 >= 16 {
+                return 0
+            }
+            lo = lo * 16 + hv2
+            d2 += 1
+        }
+        if lo < 56320 || lo > 57343 {
+            return 0
+        }
+        c = 65536 + (c - 55296) * 1024 + (lo - 56320)
+        advance = 12
+    } else if c >= 56320 && c <= 57343 {
+        return 0
+    }
+    // Encode c as UTF-8 and compare against secret[k..].
+    let bytes: Vec<u64> = []
+    if c < 128 {
+        bytes.push(c)
+    } else if c < 2048 {
+        bytes.push(192 + c / 64)
+        bytes.push(128 + c % 64)
+    } else if c < 65536 {
+        bytes.push(224 + c / 4096)
+        bytes.push(128 + (c / 64) % 64)
+        bytes.push(128 + c % 64)
+    } else {
+        bytes.push(240 + c / 262144)
+        bytes.push(128 + (c / 4096) % 64)
+        bytes.push(128 + (c / 64) % 64)
+        bytes.push(128 + c % 64)
+    }
+    if k + bytes.len() > secret.len() {
+        return 0
+    }
+    let m: u64 = 0
+    while m < bytes.len() {
+        if secret.byte(k + m).to_u64() != bytes[m] {
+            return 0
+        }
+        m += 1
+    }
+    advance * 8 + bytes.len()
+}
+
+// Match secret[k..] against a decoded span starting at text[j].
+// Each secret byte consumes at least one text byte, so a span is
+// never shorter than the remaining secret.
+fn match_from(text: str, start: u64, secret: str, k0: u64, work0: u64) -> MatchResult {
+    let j = start
+    let k = k0
+    let work = work0
+    while k < secret.len() {
+        if work == 0 {
+            return MatchResult { found: false, end: 0, work: 0, exhausted: true }
+        }
+        work -= 1
+        if j >= text.len() || text.len() - j < secret.len() - k {
+            return MatchResult { found: false, end: 0, work: work, exhausted: false }
+        }
+        let b = text.byte(j)
+        let s = secret.byte(k)
+        // Percent-encoded byte, any hex case, any byte encoded.
+        if b == 37 && j + 2 < text.len() {
+            let hi = hex_val(text.byte(j + 1))
+            let lo = hex_val(text.byte(j + 2))
+            if hi < 16 && lo < 16 && hi * 16 + lo == s.to_u64() {
+                if s == 37 {
+                    // Ambiguous: literal % also matches. Try the
+                    // decoded branch; fall back to literal.
+                    let branch = match_from(text, j + 3, secret, k + 1, work)
+                    work = branch.work
+                    if branch.found || branch.exhausted {
+                        return branch
+                    }
+                } else {
+                    j += 3
+                    k += 1
+                    continue
+                }
+            }
+        }
+        // JSON escape form.
+        if b == 92 {
+            let packed = json_escape_match(text, j, secret, k)
+            if packed > 0 {
+                if s == 92 && text.byte(j + 1) == 92 {
+                    // Ambiguous: literal \ also matches.
+                    let branch = match_from(text, j + 2, secret, k + 1, work)
+                    work = branch.work
+                    if branch.found || branch.exhausted {
+                        return branch
+                    }
+                } else {
+                    j += packed / 8
+                    k += packed % 8
+                    continue
+                }
+            }
+        }
+        // Form encoding: + for space.
+        if b == 43 && s == 32 {
+            j += 1
+            k += 1
+            continue
+        }
+        // Literal byte.
+        if b == s {
+            j += 1
+            k += 1
+            continue
+        }
+        return MatchResult { found: false, end: 0, work: work, exhausted: false }
+    }
+    MatchResult { found: true, end: j, work: work, exhausted: false }
 }
 
 fn scrub(text: str, secret: str) -> str {
-    if secret.len() == 0 {
+    if secret.len() == 0 || secret.len() > text.len() {
         return text.clone()
     }
-    let out = text.clone()
-    let variants: Vec<str> = [
-        percent_encode(secret, true, false, true),
-        percent_encode(secret, false, false, true),
-        json_escape(secret, true, true, true),
-        json_escape(secret, true, true, false),
-        json_escape(secret, false, true, true),
-        json_escape(secret, false, true, false),
-        json_escape(secret, true, false, true),
-        json_escape(secret, true, false, false),
-        json_escape(secret, false, false, true),
-        json_escape(secret, false, false, false),
-        percent_encode(secret, true, false, false),
-        percent_encode(secret, false, false, false),
-        percent_encode(secret, true, true, false),
-        percent_encode(secret, false, true, false),
-        secret.replace(" ", "+"),
-        secret.clone(),
-    ]
-    for v in variants {
-        if v.len() >= 2 {
-            out = out.replace(v, "***")
+    let out = ""
+    let i: u64 = 0
+    let work = MAX_SCRUB_WORK
+    while i < text.len() {
+        if work == 0 {
+            return "***"
         }
-    }
-    // Literal last-resort for 1-byte secrets (existing behavior).
-    if secret.len() == 1 {
-        out = out.replace(secret, "***")
+        work -= 1
+        let m = match_from(text, i, secret, 0, work)
+        work = m.work
+        if m.exhausted {
+            return "***"
+        }
+        if m.found {
+            out.push("***")
+            i = m.end
+        } else {
+            let width = utf8_width(text.byte(i))
+            out.push(text[i..i + width].clone())
+            i += width
+        }
     }
     out
 }
@@ -761,30 +907,30 @@ fn expand_inner(text: str, names: Vec<str>, values: Vec<str>, stack: Vec<str>, b
     while true {
         let start = try { rest.find("{{")? } catch { _ => {
             if rest.len() > byte_budget - out.len() || rest.len() > work_left {
-                return ExpandResult { ok: false, value: "", error: "variable expansion too large", budget: left, work: work_left }
+                return ExpandResult { ok: false, kind: 1, value: "", error: "variable expansion too large", budget: left, work: work_left }
             }
             work_left -= rest.len()
             out.push(rest.clone())
-            return ExpandResult { ok: true, value: out, error: "", budget: left, work: work_left }
+            return ExpandResult { ok: true, kind: 0, value: out, error: "", budget: left, work: work_left }
         } }
         if start > byte_budget - out.len() || start > work_left {
-            return ExpandResult { ok: false, value: "", error: "variable expansion too large", budget: left, work: work_left }
+            return ExpandResult { ok: false, kind: 1, value: "", error: "variable expansion too large", budget: left, work: work_left }
         }
         work_left -= start
         out.push(rest[0..start].clone())
         let tail = rest[start + 2..rest.len()].clone()
         let end_rel = try { tail.find("}}")? } catch { _ => {
-            return ExpandResult { ok: false, value: "", error: "unclosed variable reference", budget: left, work: work_left }
+            return ExpandResult { ok: false, kind: 2, value: "", error: "unclosed variable reference", budget: left, work: work_left }
         } }
         let var_name = tail[0..end_rel].clone().trim()
         if var_name.len() == 0 {
-            return ExpandResult { ok: false, value: "", error: "empty variable reference", budget: left, work: work_left }
+            return ExpandResult { ok: false, kind: 2, value: "", error: "empty variable reference", budget: left, work: work_left }
         }
         if stack.contains(var_name.clone()) {
-            return ExpandResult { ok: false, value: "", error: "variable expansion cycle: $var_name", budget: left, work: work_left }
+            return ExpandResult { ok: false, kind: 2, value: "", error: "variable expansion cycle: $var_name", budget: left, work: work_left }
         }
         if left == 0 {
-            return ExpandResult { ok: false, value: "", error: "variable expansion limit exceeded at: $var_name", budget: left, work: work_left }
+            return ExpandResult { ok: false, kind: 1, value: "", error: "variable expansion limit exceeded at: $var_name", budget: left, work: work_left }
         }
         left -= 1
         let value = ""
@@ -798,10 +944,10 @@ fn expand_inner(text: str, names: Vec<str>, values: Vec<str>, stack: Vec<str>, b
             i += 1
         }
         if !found {
-            return ExpandResult { ok: false, value: "", error: "missing required variable: $var_name (use --env)", budget: left, work: work_left }
+            return ExpandResult { ok: false, kind: 2, value: "", error: "missing required variable: $var_name (use --env)", budget: left, work: work_left }
         }
         if value.len() > work_left {
-            return ExpandResult { ok: false, value: "", error: "variable expansion too large at: $var_name", budget: left, work: work_left }
+            return ExpandResult { ok: false, kind: 1, value: "", error: "variable expansion too large at: $var_name", budget: left, work: work_left }
         }
         work_left -= value.len()
         let inner_stack = stack.clone()
@@ -813,13 +959,13 @@ fn expand_inner(text: str, names: Vec<str>, values: Vec<str>, stack: Vec<str>, b
         left = inner.budget
         work_left = inner.work
         if inner.value.len() > byte_budget - out.len() || inner.value.len() > work_left {
-            return ExpandResult { ok: false, value: "", error: "variable expansion too large at: $var_name", budget: left, work: work_left }
+            return ExpandResult { ok: false, kind: 1, value: "", error: "variable expansion too large at: $var_name", budget: left, work: work_left }
         }
         work_left -= inner.value.len()
         out.push(inner.value.clone())
         rest = tail[end_rel + 2..tail.len()].clone()
     }
-    ExpandResult { ok: true, value: out, error: "", budget: left, work: work_left }
+    ExpandResult { ok: true, kind: 0, value: out, error: "", budget: left, work: work_left }
 }
 
 fn expand_budgeted(text: str, names: Vec<str>, values: Vec<str>, byte_budget: u64, work: u64) -> ExpandResult {
@@ -854,7 +1000,7 @@ fn expand_headers(header_names: Vec<str>, header_values: Vec<str>, names: Vec<st
         let hv = expand_budgeted(header_values[hi], names, values, remaining, work_left)
         work_left = hv.work
         if !hv.ok {
-            if str_contains(hv.error.clone(), "too large") {
+            if hv.kind == 1 {
                 return ExpandedHeaders { values: [], error: "expanded headers exceed cumulative limit ${std.text.show(MAX_EXPANDED_HEADERS)} bytes" }
             }
             return ExpandedHeaders { values: [], error: hv.error.clone() }
@@ -1468,7 +1614,7 @@ fn run_cli(args: Vec<str>) -> u8
 
     let url_expanded = expand_budgeted(raw_url.clone(), names.clone(), values.clone(), MAX_EXPANDED_URL, MAX_EXPAND_WORK)
     if !url_expanded.ok {
-        if str_contains(url_expanded.error.clone(), "too large") {
+        if url_expanded.kind == 1 {
             return fail2(format, name, method_name, "", "expanded url exceeds limit ${std.text.show(MAX_EXPANDED_URL)} bytes", secret)?
         }
         return fail2(format, name, method_name, raw_url.clone(), url_expanded.error.clone(), secret)?
@@ -2255,4 +2401,81 @@ test "prop r7: expansion result never exceeds byte budget" (seed: u64, mut t: st
     } else {
         assert depth * pad > budget
     }
+}
+
+test "r8: mixed-case and unreserved percent-encoded secret scrubbed" {
+    let secret = "tok+en/with=chars and%space"
+    // Mixed hex case within one encoding (Sol R8 P1).
+    let mixed = "tok%2Ben%2fwith%3Dchars%20and%25space"
+    let mixed2 = "tok%2ben%2Fwith%3dchars+and%25space"
+    // Exactly one unreserved char encoded, rest uniform.
+    let one_unreserved = "%74ok%2Ben%2Fwith%3Dchars%20and%25space"
+    let one_unreserved2 = "tok%2Ben%2Fwith%3Dchars%20and%25sp%61ce"
+    assert scrub("u http://x/?t=$mixed&end", secret.clone()) == "u http://x/?t=***&end"
+    assert scrub("u http://x/?t=$mixed2&end", secret.clone()) == "u http://x/?t=***&end"
+    assert scrub("u http://x/?t=$one_unreserved&end", secret.clone()) == "u http://x/?t=***&end"
+    assert scrub("u http://x/?t=$one_unreserved2&end", secret.clone()) == "u http://x/?t=***&end"
+    // Every report field: text + JSON + url + error.
+    let url = "http://x/v1?token=$mixed&t2=$one_unreserved"
+    let v = mk_verdict(2, [fail_result(mixed.clone(), one_unreserved.clone(), mixed2.clone())], mixed.clone(), secret.clone())
+    let out = report_json(mixed.clone(), "GET", url.clone(), 0, v, secret.clone())
+    assert json_valid(out.clone())
+    assert !str_contains(out.clone(), mixed.clone())
+    assert !str_contains(out.clone(), one_unreserved.clone())
+    let text = report_text(mixed.clone(), "GET", url.clone(), 0, v, 0, secret.clone())
+    assert !str_contains(text.clone(), mixed.clone())
+    assert !str_contains(text.clone(), one_unreserved.clone())
+    // JSON-escape mixed forms in same framework: \u002B, \u002f, \/, literal.
+    let secret2 = "a+b/c=d e"
+    assert scrub("x a\\u002Bb\\u002fc\\u003Dd\\u0020e y", secret2.clone()) == "x *** y"
+    assert scrub("x a+b\\/c=d+e y", secret2.clone()) == "x *** y"
+    // Ambiguous literal forms still redacted whole.
+    assert scrub("x %25 y", "%25") == "x *** y"
+    assert scrub("x %2525 y", "%25") == "x *** y"
+    assert scrub("x \\\\ y", "\\") == "x *** y"
+    // Non-secret percent text untouched.
+    assert scrub("http://x/?q=%2f%2Bhello", secret.clone()) == "http://x/?q=%2f%2Bhello"
+}
+
+test "prop r8: generated encoding of secret never recoverable" (seed: u64, mut t: std.Tape) {
+    let core = t.pick(1000000000)
+    let secret = "s${std.text.show(core)}+/= %&?#~Az"
+    // Encode a random subset of bytes (incl. unreserved), random hex
+    // case per digit; space may become + or %20 or stay literal.
+    let enc = ""
+    let i: u64 = 0
+    while i < secret.len() {
+        let b = secret.byte(i)
+        let choice = t.pick(4)
+        if b == 32 && choice == 0 {
+            enc.push("+")
+        } else if choice == 0 && is_unreserved(b) {
+            enc.push(secret[i..i + 1].clone())
+        } else if choice == 1 {
+            enc.push(secret[i..i + 1].clone())
+        } else {
+            let hi_upper = t.pick(2) == 0
+            let lo_upper = t.pick(2) == 0
+            enc.push("%${hex_char((b / 16).to_u64(), hi_upper)}${hex_char((b % 16).to_u64(), lo_upper)}")
+        }
+        i += 1
+    }
+    let scrubbed = scrub("http://x/?t=$enc&end", secret.clone())
+    assert scrubbed == "http://x/?t=***&end"
+    assert !str_contains(scrubbed.clone(), enc.clone())
+}
+
+test "r8: expansion error kind not misclassified by variable name" {
+    let missing = expand("{{too large}}", [], [])
+    assert !missing.ok
+    assert str_contains(missing.error.clone(), "missing required variable: too large")
+    let hdr = expand_headers(["h"], ["{{too large}}"], [], [])
+    assert str_contains(hdr.error.clone(), "missing required variable: too large")
+    assert !str_contains(hdr.error.clone(), "cumulative")
+    // A real over-budget expansion still reports the limit.
+    let big = expand_budgeted("{{v}}", ["v"], [repeat_str("x", 5000)], 100, MAX_EXPAND_WORK)
+    assert !big.ok
+    assert str_contains(big.error.clone(), "too large")
+    let hdr_big = expand_headers(["h"], ["{{v}}"], ["v"], [repeat_str("x", MAX_EXPANDED_HEADERS + 1)])
+    assert str_contains(hdr_big.error.clone(), "cumulative")
 }
