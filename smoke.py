@@ -2,11 +2,16 @@
 """Kirim slice 0 acceptance smoke: fixture server + CLI exit-code matrix."""
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
+from http.server import ThreadingHTTPServer
+
+import fixture_server
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(ROOT, "kirim")
@@ -70,6 +75,76 @@ def secret_absent(parsed, secret, *raws):
         elif isinstance(node, list):
             stack.extend(node)
     return True
+
+
+def auth_transport_cases(raw_req, loopback_hits):
+    # Read the local IPv4 route without sending a packet. Bind a second fixture
+    # only to that address on an ephemeral port; keep the main fixture loopback-only.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))
+        host = probe.getsockname()[0]
+    auth = '[auth]\ntype = "bearer"\nsecret = "KIRIM_API_TOKEN"\n'
+    env = {"KIRIM_API_TOKEN": SECRET}
+
+    def request(name, url, status, *sections):
+        return raw_req(name, f'version = 1\nname = "{name}"\nmethod = "GET"\nurl = "{url}"\n'
+                       f'\n[expect]\nstatus = {status}\n\n' + "\n".join(sections))
+
+    def check(name, code, want, before, after, delta, output_ok=True):
+        ok = code == want and after - before == delta and output_ok
+        results.append((name, want, code, ok))
+        print(f"{'PASS' if ok else 'FAIL'}  {name}: exit {code} (want {want}), "
+              f"hits {before}->{after} (want +{delta}), output ok={output_ok}")
+
+    def blocked(name, path, fmt, hits, reason, *secrets):
+        before = hits()
+        code, out, err = run(["run", path, "--format", fmt], env)
+        after = hits()
+        try:
+            parsed = json.loads(out) if fmt == "json" else out
+            output_ok = reason in out and all(secret_absent(parsed, s, out, err) for s in secrets)
+        except ValueError:
+            output_ok = False
+        check(name, code, 2, before, after, 0, output_ok)
+
+    # The same endpoint must answer the CLI's unauthenticated request. The old
+    # CLI then sends an authenticated request here and would get 200, not exit 2.
+    fixture_server.TOKEN = SECRET
+    with ThreadingHTTPServer((host, 0), fixture_server.Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://{host}:{server.server_port}"
+            url = base + "/v1/clubs/auth"
+            hits = lambda: fixture_server.HITS["n"]
+            control = request("non-loopback-control", url, 401)
+            before = hits()
+            code, _, _ = run(["run", control])
+            check("unauthenticated non-loopback HTTP reaches fixture", code, 0, before, hits(), 1)
+            path = request("non-loopback-bearer", url, 200, auth)
+            for fmt in ("text", "json"):
+                blocked(f"non-loopback HTTP bearer refused ({fmt})", path, fmt, hits,
+                        "bearer auth requires HTTPS or loopback HTTP", SECRET)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    localhost = request("loopback-localhost", "HTTP://LoCaLhOsT.:18231/v1/clubs/auth", 200, auth)
+    before = loopback_hits()
+    code, out, err = run(["run", localhost], env)
+    check("localhost. HTTP bearer reaches loopback fixture", code, 0, before, loopback_hits(),
+          1, secret_absent(out, SECRET, out, err))
+
+    url = "http://127.0.0.1:18231/v1/clubs/auth"
+    for name, header, sections, fmt in (
+        ("standalone", "Authorization", (), "text"),
+        ("with-auth", "aUtHoRiZaTiOn", (auth,), "json"),
+    ):
+        literal = f"literal-{name}-do-not-print"
+        path = request(f"literal-auth-{name}", url, 200, *sections,
+                       f'[headers]\n{header} = "Bearer {literal}"\n')
+        blocked(f"literal Authorization refused ({name})", path, fmt, loopback_hits,
+                "Authorization headers are not allowed", SECRET, literal)
 
 
 def main():
@@ -328,6 +403,8 @@ def main():
             def hits():
                 with urllib.request.urlopen("http://127.0.0.1:18231/__hits", timeout=5) as r:
                     return json.loads(r.read())["hits"]
+
+            auth_transport_cases(raw_req, hits)
 
             # P1 bearer = request filename, pre-secret errors must not echo path
             path_secret = "pathsecret-token-xyz"

@@ -1553,8 +1553,43 @@ fn fail2(format: str, name: str, method: str, url: str, message: str, secret: st
     2
 }
 
+// Use the same RFC 3986 view as pkg/http's URL parser. Unlike std.url.parse,
+// it leaves the host spelling intact (no WHATWG IPv4 or host normalization).
+priv fn bearer_safe_url(url: str) -> bool {
+    let parsed: std.url.View = try { std.url.parse_view(url)? } catch { _ => return false }
+    let host = parsed.host
+    if host.len() == 0 || host == "[]" || parsed.port is .Some(0u16) { return false }
+    if std.text.eq_ignore_ascii_case(parsed.scheme, "https") { return true }
+    if !std.text.eq_ignore_ascii_case(parsed.scheme, "http") { return false }
+    if is_localhost(host) || host == "[::1]" { return true }
+    is_loopback_ipv4(host)
+}
+
+priv fn is_localhost(host: str) -> bool {
+    std.text.eq_ignore_ascii_case(host, "localhost") || std.text.eq_ignore_ascii_case(host, "localhost.")
+}
+
+priv fn is_loopback_ipv4(host: str) -> bool {
+    match http.parse_ip(host) {
+        .Some { value: http.Ip.V4 { addr } } => (addr >> 24u32) == 127u32,
+        _ => false,
+    }
+}
+
+// For authenticated HTTP, never let the system resolver turn a loopback
+// name into a non-loopback peer. Keep the original URL/Host header intact.
+priv layer BearerLoopbackLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if is_localhost(host) { return ["127.0.0.1"] }
+        if host == "[::1]" { return ["::1"] }
+        if is_loopback_ipv4(host) { return [host.clone()] }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}
+
 fn run_cli(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client }
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client,
+            std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
     fails { std.sys.IoError }
 {
     if args.len() == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
@@ -1863,6 +1898,9 @@ fn run_cli(args: Vec<str>) -> u8
                 if e.key.len() == 0 {
                     return fail2(format, name, method_name, "", "header name must not be empty", secret)?
                 }
+                if std.text.eq_ignore_ascii_case(e.key, "authorization") {
+                    return fail2(format, name, method_name, "", "Authorization headers are not allowed in [headers]; use [auth] with an environment secret reference", secret)?
+                }
                 if value_to_str(e.value) is .Some(raw_v) {
                     header_names.push(e.key.clone())
                     header_values.push(raw_v)
@@ -1885,6 +1923,9 @@ fn run_cli(args: Vec<str>) -> u8
     let url = url_expanded.value.clone()
     if url.len() > MAX_EXPANDED_URL {
         return fail2(format, name, method_name, "", "expanded url exceeds limit ${std.text.show(MAX_EXPANDED_URL)} bytes", secret)?
+    }
+    if has_auth && !bearer_safe_url(url) {
+        return fail2(format, name, method_name, url.clone(), "bearer auth requires HTTPS or loopback HTTP", secret)?
     }
     let expanded_headers = expand_headers(header_names, header_values, names, values)
     if expanded_headers.error.len() > 0 {
@@ -1915,7 +1956,18 @@ fn run_cli(args: Vec<str>) -> u8
     }
 
     let started = std.perf.now_ns()
-    let resp = try { http.Client.execute(req)? } catch { e => {
+    let resp = try {
+        // At this point authenticated URLs are already validated and have an
+        // explicit HTTP(S) authority. ClientFetch does not follow redirects.
+        if has_auth && url.len() >= 7 && std.text.eq_ignore_ascii_case(url[0..7], "http://") {
+            provide {
+                BearerLoopbackLookup,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            } { http.Client.execute(req)? }
+        } else {
+            http.Client.execute(req)?
+        }
+    } catch { e => {
         // Response capped at LIMIT+1 bytes at transport: an
         // over-limit body surfaces here, reported as the documented
         // processing-limit error (exit 2), memory bounded.
@@ -2143,7 +2195,47 @@ test "regression: short secret does not corrupt json report" {
     assert str_contains(out.clone(), "\"exit_code\":0")
 }
 
+test "bearer URL transport allowlist" {
+    let allowed: Vec<str> = [
+        "https://evil.example/", "HTTPS://EXAMPLE.COM:443/", "https://[2001:db8::2]/",
+        "http://localhost", "HTTP://LoCaLhOsT.:8080/a?b#c", "http://127.0.0.0/",
+        "http://127.255.255.255:65535/", "http://[::1]:8080/",
+        // The host is loopback; pkg/http still independently rejects userinfo.
+        "http://evil@127.0.0.1/",
+    ]
+    for url in allowed { assert bearer_safe_url(url) }
+
+    let denied: Vec<str> = [
+        "http://127.0.0.1@evil.example/", "http://localhost@evil.example/",
+        "http://evil@localhost@evil.example/", "http://127.0.0.1\\@evil.example/",
+        "http://127.1/", "http://0x7f000001/", "http://2130706433/", "http://0177.0.0.1/",
+        "http://127.00.0.1/", "http://127.0.0.1./", "http://127.0.0.256/", "http://%31%32%37.0.0.1/",
+        "localhost", "//127.0.0.1/", "/localhost", "http:localhost", "http:///localhost",
+        "ws://localhost/", "ftp://localhost/", "http://", "https:///", "http://:8080/",
+        "http://localhost.evil.example/", "http://evil-localhost/", "http://localhost../",
+        "http://[::2]/", "http://[0:0:0:0:0:0:0:1]/", "http://[::ffff:127.0.0.1]/",
+        "http://[::1%eth0]/", "http://[::1%25eth0]/", "http://[::1", "http://[]/",
+        "http://localhost:0/", "http://localhost:65536/", "http://localhost:bad/", " http://localhost/",
+    ]
+    for url in denied { assert !bearer_safe_url(url) }
+}
+
 // ---------- property tests (seed/Tape, shrinking) ----------
+
+test "prop: HTTP bearer policy distinguishes generated loopback and non-loopback hosts" (seed: u64, mut t: std.Tape) {
+    let suffix = "${std.text.show(t.pick(256))}.${std.text.show(t.pick(256))}.${std.text.show(t.pick(256))}"
+    let first = t.pick(255)
+    let non_loopback = if first < 127 { first } else { first + 1 }
+    let port = std.text.show(1 + t.pick(65535))
+    let name = if t.pick(2) == 0 { "localhost" } else { "LOCALHOST." }
+    let label = std.text.show(t.pick(100000))
+    assert bearer_safe_url("http://127.$suffix:$port/path")
+    assert bearer_safe_url("HTTP://$name:$port/path")
+    assert bearer_safe_url("http://[::1]:$port/path")
+    assert !bearer_safe_url("http://${std.text.show(non_loopback)}.$suffix:$port/path")
+    assert !bearer_safe_url("http://$name.host$label.example:$port/path")
+    assert !bearer_safe_url("http://127.$suffix@host$label.example:$port/path")
+}
 
 test "prop: redaction invariant for generated secrets" (seed: u64, mut t: std.Tape) {
     let secret = "s${t.ascii(16)}\"0\\z"

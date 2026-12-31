@@ -76,8 +76,10 @@ baseUrl = "http://127.0.0.1:18231"
 - Auth is a secret *reference*, never a value in the file:
   `[auth] type = "bearer"`, `secret = "KIRIM_API_TOKEN"` reads that
   environment variable; the value is redacted from every report field
-  before encoding. Declared auth is never silently dropped: malformed
-  auth is exit 2 and nothing is sent unauthenticated.
+  before encoding. Bearer auth requires HTTPS or loopback HTTP
+  (`localhost` with an optional trailing dot, canonical `127.0.0.0/8`, or `[::1]`).
+  Literal `Authorization` headers are rejected. Invalid auth exits 2 before
+  sending; declared auth is never silently dropped.
 - Strict v1 schema: unknown fields, wrong-typed `status`/`pointer`/
   `type`/`baseline`/auth, invalid JSON Pointers (bad `~` escape,
   non-canonical array index like `00`/`+0`), and empty/invalid
@@ -224,9 +226,8 @@ peak RSS **9,312 KiB** (`ru_maxrss`, `--version` run). Reproduce with
 
 ## Limitations / next milestones
 
-- Transport is Blood `pkg/http` client; its TLS is unaudited. Native
-  libcurl FFI transport is milestone 1. Loopback HTTP is allowed in
-  this spike build (`allow_http`/`allow_private_ips`).
+- HTTPS uses Blood 0.0.24 `pkg/http` and unaudited `pkg/tls`; native
+  libcurl FFI transport is milestone 1.
 - No desktop GUI (`pkg/ui` unproven for an editor), no web/Wasm parity
   yet (milestone 2: same golden fixtures through Wasm), no
   Postman/OpenAPI importer, no JS scripting (declarative checks only),
